@@ -1,0 +1,50 @@
+# Leader arm UDP sender — `cargo run -p teleop` / `leader-arm-sender`
+# From repo root:
+#   just teleop::list-usb
+#   just teleop::launch <ROBOT_IP> [--device /dev/…] [--freq …]   # flags go to the binary
+#   just teleop::launch-device <ROBOT_IP> <DEVICE> [-- …]         # positional device + flags
+#
+# Actuator order: default `--servo-ids 1 2 3 4 5 6` maps packet slots to follower joint_1..joint_6.
+# Permute IDs if the leader wiring order differs, e.g. `--servo-ids 2 1 3 4 5 6`.
+#
+# `justfile_directory()` is the repo root (root justfile), so Cargo workspace resolves.
+
+default:
+	@just --list
+
+# USB/serial TTY candidates (Linux: ttyACM/ttyUSB, stable by-id links; macOS: cu.* / usbmodem)
+# On macOS, use /dev/cu.* with leader-arm-sender (not /dev/tty.* — tty can block or fail reads).
+list-usb:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	shopt -s nullglob
+	if [[ "$(uname -s)" == Darwin ]]; then
+		echo "# macOS: prefer cu.* below for Dynamixel (e.g. /dev/cu.usbmodem…)" >&2
+	fi
+	paths=(/dev/serial/by-id/* /dev/ttyACM* /dev/ttyUSB* /dev/cu.* /dev/tty.usb* /dev/tty.usbmodem*)
+	if ((${#paths[@]} == 0)); then
+		echo "No serial devices found under /dev (plug in the leader arm or check permissions)." >&2
+		exit 0
+	fi
+	for p in "${paths[@]}"; do
+		[[ -e "$p" ]] && printf '%s\n' "$p"
+	done | sort -u
+
+# Build release binary (`target/release/leader-arm-sender`)
+build:
+	cd {{justfile_directory()}} && cargo build -p teleop --release
+
+# Run release: `robot_ip` plus any binary flags (`--device`, `--freq`, …)
+launch robot_ip *extra:
+	cd {{justfile_directory()}} && cargo run -p teleop --release -- --robot-ip {{robot_ip}} {{extra}}
+
+# Run release with a positional serial device (same as `--device`, explicit arg)
+launch-device robot_ip device *extra:
+	cd {{justfile_directory()}} && cargo run -p teleop --release -- --robot-ip {{robot_ip}} --device {{device}} {{extra}}
+
+# Debug build
+run robot_ip *extra:
+	cd {{justfile_directory()}} && cargo run -p teleop -- --robot-ip {{robot_ip}} {{extra}}
+
+run-device robot_ip device *extra:
+	cd {{justfile_directory()}} && cargo run -p teleop -- --robot-ip {{robot_ip}} --device {{device}} {{extra}}
