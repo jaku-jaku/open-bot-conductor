@@ -1901,9 +1901,7 @@ async fn handle_voice_result(
                             }
 
                             // Drawing skill — dispatch the real IK-based drawing skill
-                            // when voice agent sets arm_mode="draw". The innate-os skill
-                            // handles safe Cartesian trajectory planning; arm agent
-                            // commands are suppressed while it runs.
+                            // when voice agent sets arm_mode="draw".
                             if arm_mode == "draw" {
                                 let was_active = orchestrator.lock().await.skill_active;
                                 if !was_active {
@@ -1911,25 +1909,43 @@ async fn handle_voice_result(
                                         info!("[VOICE] arm_mode=draw → dispatching innate-os drawing skill");
                                         let ipc = ipc_path.to_string();
                                         let orch = orchestrator.clone();
+                                        let w = write.clone();
+                                        let tts = tts_tx.clone();
                                         {
                                             orchestrator.lock().await.skill_active = true;
                                         }
+                                        if let Some(ref m) = meta {
+                                            emit_brain_trace(&w, "voice", "skill_dispatch", m.t0, Some(m.model.as_str()),
+                                                Some(json!({"skill": "innate-os/arm_draw_image_as_waypoints"}))).await;
+                                        }
                                         tokio::spawn(async move {
+                                            let t0 = std::time::Instant::now();
                                             dispatch_skill_via_ipc(
                                                 ipc,
                                                 "innate-os/arm_draw_image_as_waypoints".to_string(),
                                                 json!({}),
                                             )
                                             .await;
+                                            let elapsed = t0.elapsed();
+                                            let failed = elapsed.as_millis() < 500;
                                             {
                                                 let mut state = orch.lock().await;
                                                 state.skill_active = false;
                                                 if state.arm_mode == "draw" {
                                                     state.arm_mode = "emotion".to_string();
-                                                    state.arm_seed = "Drawing finished! Set emotion=happy, neck_motion=nod_nod_nod — celebrate the artwork!".to_string();
+                                                    state.arm_seed = if failed {
+                                                        "Drawing skill failed! Set emotion=sad, neck_motion=upset — couldn't draw.".to_string()
+                                                    } else {
+                                                        "Drawing finished! Set emotion=happy, neck_motion=nod_nod_nod — celebrate the artwork!".to_string()
+                                                    };
                                                 }
                                             }
-                                            info!("[VOICE] drawing skill completed, arm agent resumed");
+                                            if failed {
+                                                warn!("[VOICE] drawing skill returned in {}ms — FAILED", elapsed.as_millis());
+                                                enqueue_speech("Oops, I forgot how to draw! My drawing skill isn't working.", &tts, 0);
+                                            } else {
+                                                info!("[VOICE] drawing skill completed in {:.1}s, arm agent resumed", elapsed.as_secs_f64());
+                                            }
                                         });
                                     } else {
                                         warn!("[VOICE] arm_mode=draw but skills_ipc not configured");
@@ -1999,6 +2015,10 @@ async fn handle_voice_result(
                                         .unwrap_or(json!({}));
                                     if !skill_type.is_empty() {
                                         info!("[VOICE] skill dispatch → {skill_type}");
+                                        if let Some(ref m) = meta {
+                                            emit_brain_trace(write, "voice", "skill_dispatch", m.t0, Some(m.model.as_str()),
+                                                Some(json!({"skill": &skill_type}))).await;
+                                        }
                                         let controls_arm = skill_type.contains("wave")
                                             || skill_type.contains("arm_")
                                             || skill_type.contains("pick_")
@@ -2008,11 +2028,19 @@ async fn handle_voice_result(
                                         }
                                         let ipc = ipc_path.to_string();
                                         let orch = orchestrator.clone();
+                                        let tts = tts_tx.clone();
                                         tokio::spawn(async move {
+                                            let t0 = std::time::Instant::now();
                                             dispatch_skill_via_ipc(ipc, skill_type.clone(), inputs).await;
+                                            let elapsed = t0.elapsed();
                                             if controls_arm {
                                                 orch.lock().await.skill_active = false;
-                                                info!("[VOICE] skill {skill_type} completed, arm agent resumed");
+                                            }
+                                            if elapsed.as_millis() < 500 {
+                                                warn!("[VOICE] skill {skill_type} returned in {}ms — FAILED", elapsed.as_millis());
+                                                enqueue_speech("Oops, that skill didn't work!", &tts, 0);
+                                            } else {
+                                                info!("[VOICE] skill {skill_type} completed in {:.1}s", elapsed.as_secs_f64());
                                             }
                                         });
                                     } else {
@@ -2423,15 +2451,18 @@ async fn main() -> Result<()> {
                         // {"channel":"audio","sample_rate":24000,"data":"<base64>"}
                         let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue; };
                         if v.get("channel").and_then(|c| c.as_str()) == Some("audio") {
-                            if let Some(data_str) = v.get("data").and_then(|x| x.as_str()) {
-                                let sr = v.get("sample_rate").and_then(|x| x.as_u64()).unwrap_or(24_000) as u32;
-                                if let Ok(pcm) = base64::Engine::decode(
-                                    &base64::engine::general_purpose::STANDARD,
-                                    data_str.replace(['\n', '\r', ' '], "").as_bytes(),
-                                ) {
-                                    audio_buf.lock().await.push(&pcm, sr);
+                            let audio_buf = audio_buf.clone();
+                            tokio::spawn(async move {
+                                if let Some(data_str) = v.get("data").and_then(|x| x.as_str()) {
+                                    let sr = v.get("sample_rate").and_then(|x| x.as_u64()).unwrap_or(24_000) as u32;
+                                    if let Ok(pcm) = base64::Engine::decode(
+                                        &base64::engine::general_purpose::STANDARD,
+                                        data_str.replace(['\n', '\r', ' '], "").as_bytes(),
+                                    ) {
+                                        audio_buf.lock().await.push(&pcm, sr);
+                                    }
                                 }
-                            }
+                            });
                             continue;
                         }
                         // STT transcripts from /brain/chat_in via gateway channel:"transcript".

@@ -1722,53 +1722,60 @@ async fn handle_ipc_client(
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     broadcast_tx: broadcast::Sender<String>,
 ) {
-    let (r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let mut line = String::new();
     let mut source = IpcSource::Unknown;
+
+    // Decouple socket writes from the select loop: messages go into a bounded
+    // channel and a dedicated writer task drains them.  If the consumer is slow
+    // the channel fills up and we drop messages instead of stalling the loop
+    // (which would cause broadcast Lagged drops upstream).
+    let (write_tx, mut write_rx) = mpsc::channel::<String>(64);
+    let writer_handle = tokio::spawn(async move {
+        let mut w = w;
+        while let Some(msg) = write_rx.recv().await {
+            if w.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         tokio::select! {
             recv = broadcast_rx.recv() => {
                 match recv {
                     Ok(msg) => {
-                        if w.write_all(msg.as_bytes()).await.is_err() {
-                            break;
-                        }
+                        if write_tx.try_send(msg).is_err() { continue; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            // Image channel has a tiny capacity — Lagged means stale frames
-            // were already dropped; just continue with the newest.
             recv = image_rx.recv() => {
                 match recv {
                     Ok(msg) => {
-                        if w.write_all(msg.as_bytes()).await.is_err() {
-                            break;
-                        }
+                        if write_tx.try_send(msg).is_err() { continue; }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            // Watch channels: always deliver only the latest value — no FIFO backlog.
             Ok(()) = joints_rx.changed() => {
                 let msg = joints_rx.borrow_and_update().clone();
-                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+                if !msg.is_empty() { let _ = write_tx.try_send(msg); }
             }
             Ok(()) = pose_rx.changed() => {
                 let msg = pose_rx.borrow_and_update().clone();
-                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+                if !msg.is_empty() { let _ = write_tx.try_send(msg); }
             }
             Ok(()) = odom_rx.changed() => {
                 let msg = odom_rx.borrow_and_update().clone();
-                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+                if !msg.is_empty() { let _ = write_tx.try_send(msg); }
             }
             Ok(()) = map_rx.changed() => {
                 let msg = map_rx.borrow_and_update().clone();
-                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+                if !msg.is_empty() { let _ = write_tx.try_send(msg); }
             }
             r = reader.read_line(&mut line) => {
                 match r {
@@ -1824,6 +1831,8 @@ async fn handle_ipc_client(
             }
         }
     }
+    drop(write_tx);
+    let _ = writer_handle.await;
 }
 
 /// `send_action_goal` with a 300s timeout (matches `SendActionGoal` / innate-os long-running skills).
@@ -2321,9 +2330,9 @@ async fn main() -> Result<()> {
 
     // Telemetry channel: skills, nav events, etc. — moderate capacity, ordered delivery.
     let (broadcast_tx, _) = broadcast::channel::<String>(128);
-    // Image channel: tiny capacity so stale camera frames are dropped immediately
-    // if a client falls behind, instead of building up a queue of old JPEG blobs.
-    let (image_tx, _) = broadcast::channel::<String>(8);
+    // Image channel: moderate capacity so transient consumer stalls don't immediately
+    // drop frames.  Lagged receivers still skip to the newest frame.
+    let (image_tx, _) = broadcast::channel::<String>(32);
     // Watch channels for high-rate "latest matters" topics: consumers always see
     // the most recent value, never queue stale intermediate samples.
     let (joints_watch_tx, _) = watch::channel::<String>(String::new());
