@@ -7,6 +7,30 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Per-agent configuration loaded from the `agents:` section of character.yaml.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct AgentConfig {
+    /// Tick interval in milliseconds (how often this agent calls Gemini).
+    pub interval_ms: Option<u64>,
+    /// Which camera IDs (keys from `cameras:`) this agent receives.
+    pub cameras: Option<Vec<String>>,
+    /// System instruction sent as `systemInstruction` to Gemini.
+    pub system_prompt: Option<String>,
+    /// JSON schema contract appended to system_prompt.
+    pub json_contract: Option<String>,
+    /// Per-turn user suffix (appended after image labels).
+    #[serde(default)]
+    pub user_suffix: String,
+}
+
+/// Optional per-agent section in character.yaml.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct AgentsConfig {
+    pub arm: Option<AgentConfig>,
+    pub nav: Option<AgentConfig>,
+    pub voice: Option<AgentConfig>,
+}
+
 /// Fallback when `config/character.yaml` is missing (single topic substring, e.g. `main_camera`).
 pub fn legacy_single_camera(topic_substring: &str) -> CharacterFile {
     let mut cameras = HashMap::new();
@@ -26,6 +50,7 @@ pub fn legacy_single_camera(topic_substring: &str) -> CharacterFile {
             json_contract: r#"Reply with one JSON object: {"speech": string, "cmd_vel": {"linear_x": number, "angular_z": number} | null, "arm_position_rad": number[] | null}"#.to_string(),
             combined_user_suffix: "Answer with JSON only.".to_string(),
         },
+        agents: AgentsConfig::default(),
     }
 }
 
@@ -36,6 +61,8 @@ pub struct CharacterFile {
     #[serde(default)]
     pub kinematics: serde_yaml::Value,
     pub prompts: Prompts,
+    #[serde(default)]
+    pub agents: AgentsConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,7 +122,15 @@ impl CharacterFile {
         self.prompts.combined_user_suffix.trim()
     }
 
+    /// Build the kinematics YAML block as a string for embedding in agent prompts.
+    pub fn kinematics_yaml(&self) -> String {
+        serde_yaml::to_string(&self.kinematics).unwrap_or_else(|e| {
+            tracing::warn!("serialize kinematics for prompt: {e}");
+            String::new()
+        })
+    }
 }
+
 
 /// Strip optional ``` / ```json fences; parse first JSON object in string.
 pub fn extract_json_object(text: &str) -> Result<Value> {

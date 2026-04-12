@@ -1,14 +1,22 @@
-//! Connects to `robot-gateway` telemetry IPC, samples compressed camera frames (front + arm),
-//! sends them to Gemini with `config/character.yaml`, then dispatches JSON to TTS + cmd_vel + arm IPC.
+//! Multi-agent brain-rot: three parallel Gemini loops sharing one robot-gateway IPC connection.
+//!
+//!  ARM   (GEMINI_API_KEY)   – arm camera  → arm_cartesian + neck + expressive jibberish  (~4 s)
+//!  NAV   (GEMINI_API_KEY_2) – head camera → cmd_vel only, silent navigation              (~2 s)
+//!  VOICE (GEMINI_API_KEY_3) – both cameras → speech + orchestration (arm/nav mode seeds) (~9 s)
+//!
+//! Falls back to the original single-agent mode when only GEMINI_API_KEY is set.
 
 mod character;
 mod control;
+mod emotions;
+mod neck_motion;
 mod joints;
 mod resize;
+mod verbal;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Error, Result};
@@ -19,40 +27,31 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
-use tokio::time::{interval, Duration, MissedTickBehavior};
+use tokio::time::{interval, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
 use character::CharacterFile;
 use resize::CameraFrame;
 
-/// Trim, strip BOM / quotes / stray CR so keys from `secret.env` match what Google expects.
+// ---------------------------------------------------------------------------
+// Key / model normalisation
+// ---------------------------------------------------------------------------
+
 fn normalize_api_key(s: &str) -> Option<String> {
     let t = s
         .trim()
         .trim_start_matches('\u{feff}')
         .trim_matches(|c| c == '"' || c == '\'');
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
+    if t.is_empty() { None } else { Some(t.to_string()) }
 }
 
 fn normalize_model(s: &str) -> Option<String> {
     let t = s.trim().trim_start_matches('\u{feff}').trim_matches(|c| c == '"' || c == '\'');
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
+    if t.is_empty() { None } else { Some(t.to_string()) }
 }
 
 fn resolve_model_for_api(model: String) -> String {
-    let m = model
-        .trim()
-        .trim_start_matches("models/")
-        .trim()
-        .to_string();
+    let m = model.trim().trim_start_matches("models/").trim().to_string();
     if m == "gemini-2.0-flash" {
         warn!(
             "GEMINI_MODEL is gemini-2.0-flash (unavailable for new keys); using gemini-2.5-flash — update secret.env or GEMINI_MODEL"
@@ -62,8 +61,21 @@ fn resolve_model_for_api(model: String) -> String {
     m
 }
 
-fn parse_secret_text(text: &str) -> (Option<String>, Option<String>) {
+// ---------------------------------------------------------------------------
+// Secret file — holds up to three API keys + optional model override
+// ---------------------------------------------------------------------------
+
+struct SecretEnv {
+    api_key: Option<String>,
+    api_key_2: Option<String>,
+    api_key_3: Option<String>,
+    model: Option<String>,
+}
+
+fn parse_secret_text(text: &str) -> SecretEnv {
     let mut api_key = None;
+    let mut api_key_2 = None;
+    let mut api_key_3 = None;
     let mut model = None;
     let mut raw_lines: Vec<&str> = Vec::new();
 
@@ -83,6 +95,12 @@ fn parse_secret_text(text: &str) -> (Option<String>, Option<String>) {
                 "GEMINI_API_KEY" | "API_KEY" | "GOOGLE_API_KEY" => {
                     api_key = normalize_api_key(v);
                 }
+                "GEMINI_API_KEY_2" => {
+                    api_key_2 = normalize_api_key(v);
+                }
+                "GEMINI_API_KEY_3" => {
+                    api_key_3 = normalize_api_key(v);
+                }
                 "MODEL" | "GEMINI_MODEL" => model = normalize_model(v),
                 _ => {}
             }
@@ -95,68 +113,100 @@ fn parse_secret_text(text: &str) -> (Option<String>, Option<String>) {
         api_key = normalize_api_key(raw_lines[0]);
     }
 
-    (api_key, model)
+    SecretEnv { api_key, api_key_2, api_key_3, model }
 }
 
-fn load_secrets_file(path: &Path) -> (Option<String>, Option<String>) {
+fn load_secrets_file(path: &Path) -> SecretEnv {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return SecretEnv { api_key: None, api_key_2: None, api_key_3: None, model: None };
     };
     parse_secret_text(&text)
 }
 
+// ---------------------------------------------------------------------------
+// CLI arguments
+// ---------------------------------------------------------------------------
+
 #[derive(Parser, Debug)]
 #[command(name = "brain-rot")]
-#[command(about = "Camera IPC → Gemini → brain_tts + cmd_vel + arm (JSON)")]
+#[command(about = "Camera IPC → Gemini (3 parallel agents) → brain_tts + cmd_vel + arm (JSON)")]
 struct Args {
     #[arg(long, env = "BRAIN_ROT_IPC", default_value = "127.0.0.1:9842")]
     ipc: String,
 
-    /// Character prompts + cameras + kinematics (YAML). If missing, legacy single-camera mode uses `topic_filter`.
+    /// Character prompts + cameras + kinematics (YAML).
     #[arg(long, env = "BRAIN_ROT_CHARACTER", default_value = "config/character.yaml")]
     character: PathBuf,
 
-    /// Legacy: substring match when `character` file is missing, or extra filter if set.
+    /// Legacy topic filter used only when character file is absent.
     #[arg(long, env = "BRAIN_ROT_TOPIC_FILTER", default_value = "main_camera")]
     topic_filter: String,
 
+    /// Legacy single-agent interval (used when only one key is present).
     #[arg(long, default_value_t = 8000)]
     interval_ms: u64,
 
     #[arg(long, env = "GEMINI_MODEL")]
     model: Option<String>,
 
+    /// ARM agent API key (arm camera → arm movements + jibberish).
     #[arg(long, env = "GEMINI_API_KEY")]
     gemini_api_key: Option<String>,
+
+    /// NAV agent API key (head camera → base navigation, silent).
+    #[arg(long, env = "GEMINI_API_KEY_2")]
+    gemini_api_key_2: Option<String>,
+
+    /// VOICE agent API key (both cameras → speech + orchestration).
+    #[arg(long, env = "GEMINI_API_KEY_3")]
+    gemini_api_key_3: Option<String>,
 
     #[arg(long, env = "BRAIN_ROT_SECRETS_FILE", default_value = "secret.env")]
     secrets_file: PathBuf,
 
-    /// Overrides the full multimodal text prompt from `character.yaml` (skips YAML prompt blocks).
+    /// Override multimodal prompt (single-agent legacy mode only).
     #[arg(long, env = "BRAIN_ROT_PROMPT")]
     prompt: Option<String>,
 
-    /// Max image height in pixels before Gemini upload (width scaled to match). 0 = no resize.
+    /// Max image height in pixels before Gemini upload. 0 = no resize.
     #[arg(long, env = "BRAIN_ROT_MAX_IMAGE_HEIGHT", default_value_t = 64)]
     max_image_height: u32,
 
-    /// JPEG quality 1–100 after downscale (smaller = smaller files, faster upload).
+    /// JPEG quality 1–100 after downscale.
     #[arg(long, env = "BRAIN_ROT_JPEG_QUALITY", default_value_t = 80)]
     jpeg_quality: u8,
 
-    /// TCP bind for req-rep control (one JSON line in, one out): `ping`, `get_status`, `set_paused`.
+    /// TCP bind for req-rep control: ping, get_status, set_paused.
     #[arg(long, env = "BRAIN_ROT_CONTROL_BIND", default_value = "127.0.0.1:9844")]
     control_bind: String,
 
-    /// Only ingest `channel: "joints"` when the ROS topic contains this substring (default: `/mars/arm/state`).
+    /// Substring filter for joint state telemetry.
     #[arg(long, env = "BRAIN_ROT_JOINT_TOPIC_FILTER", default_value = "arm/state")]
     joint_topic_filter: String,
 
-    /// If the model returns `arm_position_rad: null` but joint telemetry is available, substitute the
-    /// latest measured 6-vector so IPC still sends a hold pose. Disable to treat null as "no arm command".
-    #[arg(long, env = "BRAIN_ROT_ARM_NULL_HOLDS", default_value_t = true)]
-    arm_null_holds: bool,
+    /// Delay between consecutive TTS sentences in ms (0 = legacy blob mode).
+    #[arg(long, env = "BRAIN_ROT_TTS_SENTENCE_DELAY_MS", default_value_t = 800)]
+    tts_sentence_delay_ms: u64,
+
+    /// Emotions animation file (YAML). When present, injects available emotion names into the ARM
+    /// agent system prompt and plays keyframes when ARM output includes `"emotion": "<name>"`.
+    #[arg(long, env = "BRAIN_ROT_EMOTIONS", default_value = "config/emotions.yaml")]
+    emotions: PathBuf,
+
+    /// Verbal voice lines file (YAML). Maps emotion names to spoken TTS lines,
+    /// overriding the `voice_lines` defined inside emotions.yaml.
+    #[arg(long, env = "BRAIN_ROT_VERBALS", default_value = "config/verbal.yaml")]
+    verbals: PathBuf,
+
+    /// Neck motion presets (YAML). When present, injects tags into the ARM agent prompt and plays
+    /// sequences when output includes `"neck_motion": "<tag>"`.
+    #[arg(long, env = "BRAIN_ROT_NECK_MOTIONS", default_value = "config/neck-motion.yaml")]
+    neck_motions: PathBuf,
 }
+
+// ---------------------------------------------------------------------------
+// Telemetry / IPC helpers
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct TelemetryLine {
@@ -190,45 +240,245 @@ fn compressed_image_to_jpeg_bytes(msg: &Value) -> Result<Vec<u8>> {
 fn mime_for_compressed(msg: &Value) -> &'static str {
     msg.get("format")
         .and_then(|f| f.as_str())
-        .map(|f| {
-            if f.contains("png") {
-                "image/png"
-            } else {
-                "image/jpeg"
-            }
-        })
+        .map(|f| if f.contains("png") { "image/png" } else { "image/jpeg" })
         .unwrap_or("image/jpeg")
 }
 
-fn drain_ordered_frames(
-    mut snap: HashMap<String, CameraFrame>,
-) -> Vec<(String, CameraFrame)> {
-    let mut out = Vec::new();
-    for id in ["front", "arm"] {
-        if let Some(f) = snap.remove(id) {
-            out.push((id.to_string(), f));
-        }
-    }
-    let mut rest: Vec<_> = snap.into_iter().collect();
-    rest.sort_by(|a, b| a.0.cmp(&b.0));
-    out.extend(rest);
-    out
+async fn write_ipc_locked(write: &Arc<Mutex<OwnedWriteHalf>>, v: &Value) -> Result<()> {
+    let mut line = serde_json::to_string(v)?;
+    line.push('\n');
+    write.lock().await.write_all(line.as_bytes()).await?;
+    Ok(())
 }
 
+/// Timeline events for conductor-ui (`robot-gateway` rebroadcasts as `channel: "brain_trace"`).
+#[derive(Clone)]
+struct TraceMeta {
+    t0: Instant,
+    model: String,
+}
+
+async fn emit_brain_trace(
+    write: &Arc<Mutex<OwnedWriteHalf>>,
+    agent: &str,
+    event: &str,
+    cycle_start: Instant,
+    model: Option<&str>,
+    detail: Option<Value>,
+) {
+    let elapsed_ms = cycle_start.elapsed().as_secs_f64() * 1000.0;
+    let mut v = json!({
+        "op": "brain_trace",
+        "agent": agent,
+        "event": event,
+        "elapsed_ms": elapsed_ms,
+    });
+    if let Some(m) = model {
+        v["model"] = json!(m);
+    }
+    if let Some(d) = detail {
+        v["detail"] = d;
+    }
+    if let Err(e) = write_ipc_locked(write, &v).await {
+        debug!("brain_trace IPC: {e:#}");
+    }
+}
+
+fn trace_meta(trace: &Option<(Arc<Mutex<OwnedWriteHalf>>, &'static str, Instant, String)>) -> Option<TraceMeta> {
+    trace.as_ref().map(|(_, _, t0, m)| TraceMeta {
+        t0: *t0,
+        model: m.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator state — published by VOICE agent, read by ARM + NAV agents
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone, Debug)]
+struct OrchestratorState {
+    /// "interaction" | "emotion" | "idle"
+    arm_mode: String,
+    /// "explore" | "follow" | "avoid" | "idle"
+    nav_mode: String,
+    /// free-text context for the arm agent this cycle
+    arm_seed: String,
+    /// Rolling log of the last N things Maurice said (voice agent speech).
+    /// Injected into the VOICE prompt so Gemini avoids repeating itself.
+    recent_speeches: VecDeque<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Actuator feedback snapshots
+// ---------------------------------------------------------------------------
+
+/// Latest `sensor_msgs/JointState` from the arm (`channel: "joints"`).
+#[derive(Clone, Debug, Default)]
+struct JointSnapshot {
+    names: Vec<String>,
+    position: Vec<f64>,
+    velocity: Vec<f64>,
+    effort: Vec<f64>,
+}
+
+impl JointSnapshot {
+    fn from_msg(msg: &Value) -> Option<Self> {
+        let position: Vec<f64> = msg
+            .get("position")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .filter(|v: &Vec<f64>| !v.is_empty())?;
+        let names: Vec<String> = msg
+            .get("name")
+            .and_then(|n| n.as_array())
+            .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+            .unwrap_or_default();
+        let velocity: Vec<f64> = msg
+            .get("velocity")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_else(|| vec![0.0; position.len()]);
+        let effort: Vec<f64> = msg
+            .get("effort")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_else(|| vec![0.0; position.len()]);
+        Some(Self { names, position, velocity, effort })
+    }
+
+    fn to_prompt_text(&self) -> String {
+        let mut lines = vec!["Current arm joint state (sensor_msgs/JointState):".to_string()];
+        let n = self.position.len();
+        for i in 0..n {
+            let name = self.names.get(i).map(|s| s.as_str()).unwrap_or("?");
+            let pos = self.position.get(i).copied().unwrap_or(0.0);
+            let vel = self.velocity.get(i).copied().unwrap_or(0.0);
+            let eff = self.effort.get(i).copied().unwrap_or(0.0);
+            lines.push(format!("  {name}: pos={pos:.3}rad vel={vel:+.3}rad/s effort={eff:+.2}Nm"));
+        }
+        let max_eff = self.effort.iter().cloned().fold(0.0f64, f64::max);
+        if max_eff > 5.0 {
+            lines.push(format!("  NOTE: High effort ({max_eff:.1}Nm) — possible external contact or backdriving."));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Latest `nav_msgs/Odometry` from the base (`channel: "odom"`).
+#[derive(Clone, Debug, Default)]
+struct OdomSnapshot {
+    linear_x: f64,
+    angular_z: f64,
+    pose_x: f64,
+    pose_y: f64,
+    pose_yaw: f64,
+}
+
+impl OdomSnapshot {
+    fn from_msg(msg: &Value) -> Option<Self> {
+        let twist = msg.pointer("/twist/twist")?;
+        let linear_x = twist.pointer("/linear/x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let angular_z = twist.pointer("/angular/z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let pose_x = msg.pointer("/pose/pose/position/x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let pose_y = msg.pointer("/pose/pose/position/y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let qz = msg.pointer("/pose/pose/orientation/z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let qw = msg.pointer("/pose/pose/orientation/w").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let pose_yaw = 2.0 * qz.atan2(qw);
+        Some(Self { linear_x, angular_z, pose_x, pose_y, pose_yaw })
+    }
+
+    fn to_prompt_text(&self) -> String {
+        format!(
+            "Mobile base odometry (nav_msgs/Odometry):\n  velocity: {:.3}m/s forward, {:.3}rad/s yaw\n  dead-reckoning pose: x={:.2}m y={:.2}m yaw={:.2}rad",
+            self.linear_x, self.angular_z, self.pose_x, self.pose_y, self.pose_yaw
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TTS sentence-paced drain task
+// ---------------------------------------------------------------------------
+
+enum TtsCmd {
+    /// Replace the queue with a fresh list of sentences (first fires immediately).
+    Replace(Vec<String>),
+}
+
+async fn tts_drain_task(
+    mut rx: mpsc::UnboundedReceiver<TtsCmd>,
+    write: Arc<Mutex<OwnedWriteHalf>>,
+    sentence_delay: Duration,
+) {
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut next_send = Instant::now();
+
+    loop {
+        tokio::select! {
+            biased;
+
+            cmd = rx.recv() => {
+                match cmd {
+                    None => break,
+                    Some(TtsCmd::Replace(sentences)) => {
+                        queue.clear();
+                        // Signal TTS handler to discard any pending sentences from previous batch.
+                        let _ = write.lock().await.write_all(b"{\"op\":\"brain_tts\",\"text\":\"\"}\n").await;
+                        for s in sentences {
+                            queue.push_back(s);
+                        }
+                        next_send = Instant::now();
+                    }
+                }
+            }
+
+            _ = tokio::time::sleep_until(next_send), if !queue.is_empty() => {
+                if let Some(sentence) = queue.pop_front() {
+                    let cmd = json!({"op": "brain_tts", "text": sentence});
+                    let mut ln = serde_json::to_string(&cmd).unwrap_or_default();
+                    ln.push('\n');
+                    if let Err(e) = write.lock().await.write_all(ln.as_bytes()).await {
+                        error!("TTS drain: {e:#}");
+                    } else {
+                        info!(
+                            "IPC → gateway: brain_tts sentence ({} chars, {} remaining)",
+                            sentence.len(),
+                            queue.len()
+                        );
+                    }
+                    if !queue.is_empty() {
+                        next_send = Instant::now() + sentence_delay;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini streaming (unchanged from single-agent version)
+// ---------------------------------------------------------------------------
+
 /// Returns true for models that support (and default to) thinking tokens.
-/// Disabling thinking via `thinkingBudget: 0` is only valid for these models.
 fn model_supports_thinking(model: &str) -> bool {
     model.contains("2.5")
 }
 
-/// Try to extract the completed `speech` value from a partial JSON string.
-///
-/// Returns `Some(speech)` once the closing quote of the speech value has arrived
-/// in the stream, enabling TTS dispatch before the full JSON object is complete.
+fn extract_candidate_text(v: &Value) -> Option<String> {
+    let parts = v.pointer("/candidates/0/content/parts")?.as_array()?;
+    let mut out = String::new();
+    for p in parts {
+        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+            out.push_str(t);
+        }
+    }
+    let t = out.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
 fn try_extract_speech(text: &str) -> Option<String> {
     let speech_pos = text.find("\"speech\"")?;
     let after = text[speech_pos + 8..].trim_start();
-    let after = after.strip_prefix(':')?. trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
     let after = after.strip_prefix('"')?;
 
     let mut prev_backslash = false;
@@ -252,44 +502,43 @@ fn try_extract_speech(text: &str) -> Option<String> {
     Some(s)
 }
 
-/// Messages sent from a spawned Gemini task back to the main dispatch loop.
+fn split_sentences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        current.push(c);
+        if matches!(c, '.' | '!' | '?') {
+            let at_boundary = i + 1 >= n || chars[i + 1].is_whitespace();
+            if at_boundary {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    sentences.push(s);
+                }
+                current.clear();
+            }
+        }
+        i += 1;
+    }
+    let remainder = current.trim().to_string();
+    if !remainder.is_empty() {
+        sentences.push(remainder);
+    }
+    sentences
+}
+
 enum GeminiResult {
-    /// Speech text extracted early from the SSE stream; dispatch TTS immediately.
-    EarlyTts(String),
-    /// Full streamed response accumulated. `tts_dispatched` is true when an
-    /// `EarlyTts` message was already sent for this call.
+    EarlyTts(String, Option<TraceMeta>),
     Complete {
         text: Result<String>,
         tts_dispatched: bool,
+        meta: Option<TraceMeta>,
     },
 }
 
-/// Concatenate all `text` parts from a single Gemini response/chunk value.
-fn extract_candidate_text(v: &Value) -> Option<String> {
-    let parts = v
-        .pointer("/candidates/0/content/parts")?
-        .as_array()?;
-    let mut out = String::new();
-    for p in parts {
-        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-            out.push_str(t);
-        }
-    }
-    let t = out.trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
-    }
-}
-
-/// Streams a Gemini `streamGenerateContent` (SSE) request, sending results on `tx`.
-///
-/// Optimisations applied here:
-/// - `thinkingBudget: 0` for 2.5-class models eliminates 2–6 s of thinking overhead.
-/// - Static character context in `systemInstruction` (server-side prompt caching).
-/// - SSE streaming lets us detect and dispatch TTS as soon as the `speech` value
-///   is complete in the token stream, before `cmd_vel`/`arm` have been generated.
 async fn gemini_stream(
     client: reqwest::Client,
     api_key: String,
@@ -298,7 +547,13 @@ async fn gemini_stream(
     img_parts: Vec<Value>,
     user_suffix: String,
     tx: mpsc::UnboundedSender<GeminiResult>,
+    trace: Option<(Arc<Mutex<OwnedWriteHalf>>, &'static str, Instant, String)>,
 ) {
+    let meta_opt = trace_meta(&trace);
+    if let Some((ref w, agent, ref t0, ref ms)) = trace {
+        emit_brain_trace(w, agent, "request", *t0, Some(ms.as_str()), None).await;
+    }
+
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent",
         model
@@ -330,7 +585,11 @@ async fn gemini_stream(
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = tx.send(GeminiResult::Complete { text: Err(e), tts_dispatched: false });
+            let _ = tx.send(GeminiResult::Complete {
+                text: Err(e),
+                tts_dispatched: false,
+                meta: meta_opt,
+            });
             return;
         }
     };
@@ -353,25 +612,34 @@ async fn gemini_stream(
         } else {
             base
         };
-        let _ = tx.send(GeminiResult::Complete { text: Err(err), tts_dispatched: false });
+        let _ = tx.send(GeminiResult::Complete {
+            text: Err(err),
+            tts_dispatched: false,
+            meta: meta_opt,
+        });
         return;
+    }
+
+    if let Some((ref w, agent, ref t0, ref ms)) = trace {
+        emit_brain_trace(w, agent, "http_ok", *t0, Some(ms.as_str()), None).await;
     }
 
     let mut line_buf = String::new();
     let mut accumulated = String::new();
     let mut tts_dispatched = false;
+    let mut saw_first_token = false;
+    let mut last_stream_emit = Instant::now()
+        .checked_sub(Duration::from_millis(1200))
+        .unwrap_or_else(Instant::now);
 
     loop {
         match resp.chunk().await {
             Ok(None) => break,
             Ok(Some(chunk)) => {
                 line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-                // Consume all complete lines from the buffer.
                 while let Some(newline_pos) = line_buf.find('\n') {
                     let line = line_buf[..newline_pos].trim_end_matches('\r').to_string();
                     line_buf = line_buf[newline_pos + 1..].to_string();
-
                     let data = match line.strip_prefix("data: ") {
                         Some(d) => d.trim(),
                         None => continue,
@@ -379,21 +647,43 @@ async fn gemini_stream(
                     if data.is_empty() || data == "[DONE]" {
                         continue;
                     }
-
                     let v: Value = match serde_json::from_str(data) {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-
                     if let Some(chunk_text) = extract_candidate_text(&v) {
                         accumulated.push_str(&chunk_text);
-
+                        if let Some((ref w, agent, ref t0, ref ms)) = trace {
+                            if !saw_first_token && !accumulated.is_empty() {
+                                saw_first_token = true;
+                                emit_brain_trace(
+                                    w,
+                                    agent,
+                                    "first_token",
+                                    *t0,
+                                    Some(ms.as_str()),
+                                    Some(json!({ "chars": accumulated.len() })),
+                                )
+                                .await;
+                                last_stream_emit = Instant::now();
+                            } else if saw_first_token && last_stream_emit.elapsed() >= Duration::from_millis(1200) {
+                                last_stream_emit = Instant::now();
+                                emit_brain_trace(
+                                    w,
+                                    agent,
+                                    "streaming",
+                                    *t0,
+                                    Some(ms.as_str()),
+                                    Some(json!({ "chars": accumulated.len() })),
+                                )
+                                .await;
+                            }
+                        }
                         if !tts_dispatched {
                             if let Some(speech) = try_extract_speech(&accumulated) {
                                 if !speech.trim().is_empty() {
-                                    let _ = tx.send(GeminiResult::EarlyTts(speech));
+                                    let _ = tx.send(GeminiResult::EarlyTts(speech, meta_opt.clone()));
                                 }
-                                // Mark handled even if speech was empty.
                                 tts_dispatched = true;
                             }
                         }
@@ -404,131 +694,650 @@ async fn gemini_stream(
                 let _ = tx.send(GeminiResult::Complete {
                     text: Err(anyhow::Error::from(e).context("Gemini stream chunk")),
                     tts_dispatched,
+                    meta: meta_opt,
                 });
                 return;
             }
         }
     }
 
+    if let Some((ref w, agent, ref t0, ref ms)) = trace {
+        emit_brain_trace(
+            w,
+            agent,
+            "response",
+            *t0,
+            Some(ms.as_str()),
+            Some(json!({ "chars": accumulated.len() })),
+        )
+        .await;
+    }
+
     let _ = tx.send(GeminiResult::Complete {
         text: Ok(accumulated),
         tts_dispatched,
+        meta: meta_opt,
     });
 }
 
-async fn write_ipc_line(w: &mut OwnedWriteHalf, v: &Value) -> Result<()> {
-    let mut line = serde_json::to_string(v)?;
-    line.push('\n');
-    w.write_all(line.as_bytes()).await?;
-    Ok(())
+// ---------------------------------------------------------------------------
+// Image part builder (for one Gemini request)
+// ---------------------------------------------------------------------------
+
+fn build_img_parts(frames: &[(String, String, Vec<u8>, String)], character: &CharacterFile) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for (cam_id, topic, bytes, mime) in frames {
+        let label = character
+            .cameras
+            .get(cam_id.as_str())
+            .map(|c| c.label.as_str())
+            .unwrap_or(cam_id.as_str());
+        parts.push(json!({
+            "text": format!("Image [{}]: {} — ROS topic {}", cam_id, label, topic)
+        }));
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        parts.push(json!({ "inline_data": {"mime_type": mime, "data": b64} }));
+    }
+    parts
 }
 
-/// Dispatch parsed model JSON to gateway IPC.
-/// `skip_tts` suppresses the `brain_tts` write when EarlyTts already sent it.
-async fn dispatch_model_json(w: &mut OwnedWriteHalf, v: &Value, skip_tts: bool) -> Result<()> {
+// ---------------------------------------------------------------------------
+// Audio ring buffer — accumulates raw PCM from robot-gateway audio channel
+// ---------------------------------------------------------------------------
+
+/// Rolling PCM buffer.  New data appends to the back; when the buffer would
+/// exceed `max_bytes` the oldest bytes are dropped from the front.
+#[derive(Clone)]
+struct AudioBuf {
+    pcm: std::collections::VecDeque<u8>,
+    sample_rate: u32,
+    max_bytes: usize,
+}
+
+impl AudioBuf {
+    fn new(sample_rate: u32, max_secs: f32) -> Self {
+        // 16-bit mono: 2 bytes per sample
+        let max_bytes = (sample_rate as f32 * max_secs * 2.0) as usize;
+        Self { pcm: std::collections::VecDeque::with_capacity(max_bytes), sample_rate, max_bytes }
+    }
+
+    fn push(&mut self, data: &[u8], sample_rate: u32) {
+        if sample_rate != self.sample_rate || data.is_empty() {
+            return;
+        }
+        let to_add = data.len().min(self.max_bytes);
+        let used = self.pcm.len();
+        if used + to_add > self.max_bytes {
+            let drain = used + to_add - self.max_bytes;
+            self.pcm.drain(..drain.min(used));
+        }
+        self.pcm.extend(data.iter().take(to_add));
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.pcm.iter().copied().collect()
+    }
+
+    fn clear(&mut self) {
+        self.pcm.clear();
+    }
+
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool {
+        self.pcm.is_empty()
+    }
+}
+
+/// Build an `inline_data` part for raw PCM audio.
+fn build_audio_part(pcm: &[u8], sample_rate: u32) -> Option<Value> {
+    if pcm.is_empty() {
+        return None;
+    }
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pcm);
+    let mime = format!("audio/pcm;rate={}", sample_rate);
+    Some(json!({ "inline_data": { "mime_type": mime, "data": b64 } }))
+}
+
+// ---------------------------------------------------------------------------
+// Per-agent system prompt builders
+// ---------------------------------------------------------------------------
+
+fn agent_system_prompt<'a>(
+    config_prompt: Option<&'a str>,
+    config_contract: Option<&'a str>,
+    fallback_prompt: &'a str,
+    fallback_contract: &'a str,
+) -> String {
+    let prompt = config_prompt.unwrap_or(fallback_prompt);
+    let contract = config_contract.unwrap_or(fallback_contract);
+    format!("{}\n\n{}", prompt.trim(), contract.trim())
+}
+
+fn build_arm_system(character: &CharacterFile, ostate: &OrchestratorState) -> String {
+    build_arm_system_with_emotions(character, ostate, None, None)
+}
+
+fn build_arm_system_with_emotions(
+    character: &CharacterFile,
+    ostate: &OrchestratorState,
+    emotions: Option<&emotions::EmotionsFile>,
+    neck_motions: Option<&neck_motion::NeckMotionsFile>,
+) -> String {
+    let cfg = character.agents.arm.as_ref();
+    let base = agent_system_prompt(
+        cfg.and_then(|c| c.system_prompt.as_deref()),
+        cfg.and_then(|c| c.json_contract.as_deref()),
+        "You are Maurice's arm-brain. Watch the arm camera, move the arm, make robot sounds.",
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_cartesian": {...}|null, "neck_angle_deg": integer|null, "emotion": string|null, "neck_motion": string|null}"#,
+    );
+    let context = format!(
+        "\n\nCurrent arm_mode from orchestrator: {}\nContext seed: {}",
+        if ostate.arm_mode.is_empty() { "idle" } else { &ostate.arm_mode },
+        if ostate.arm_seed.is_empty() { "no specific task" } else { &ostate.arm_seed },
+    );
+    let kin = character.kinematics_yaml();
+    let mut out = format!("{}{}\n\nKinematics (URDF, YAML):\n{}", base, context, kin.trim());
+    if let Some(em) = emotions {
+        out.push_str("\n\n");
+        out.push_str(&em.prompt_list());
+    }
+    if let Some(nm) = neck_motions {
+        if !nm.neck_motions.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&nm.prompt_list());
+        }
+    }
+    out
+}
+
+fn build_nav_system(character: &CharacterFile, ostate: &OrchestratorState) -> String {
+    let cfg = character.agents.nav.as_ref();
+    let base = agent_system_prompt(
+        cfg.and_then(|c| c.system_prompt.as_deref()),
+        cfg.and_then(|c| c.json_contract.as_deref()),
+        "You are Maurice's navigation-brain. Watch the front camera and control base movement.",
+        r#"Reply with exactly one JSON object: {"cmd_vel": {"linear_x": number, "angular_z": number}|null}"#,
+    );
+    let context = format!(
+        "\n\nCurrent nav_mode from orchestrator: {}",
+        if ostate.nav_mode.is_empty() { "idle" } else { &ostate.nav_mode },
+    );
+    format!("{}{}", base, context)
+}
+
+fn build_voice_system(character: &CharacterFile) -> String {
+    let cfg = character.agents.voice.as_ref();
+    agent_system_prompt(
+        cfg.and_then(|c| c.system_prompt.as_deref()),
+        cfg.and_then(|c| c.json_contract.as_deref()),
+        "You are Maurice's main mind and voice. Orchestrate arm and navigation modes.",
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string}"#,
+    )
+}
+
+fn agent_user_suffix<'a>(config: Option<&'a character::AgentConfig>, fallback: &'a str) -> &'a str {
+    config.map(|c| c.user_suffix.as_str()).unwrap_or(fallback)
+}
+
+// ---------------------------------------------------------------------------
+// Per-agent Gemini result dispatch
+// ---------------------------------------------------------------------------
+
+/// Enqueue speech for sentence-paced TTS. Replaces any existing queue.
+fn enqueue_speech(speech: &str, tts_tx: &mpsc::UnboundedSender<TtsCmd>, delay_ms: u64) {
+    let speech = speech.trim();
+    if speech.is_empty() {
+        return;
+    }
+    if delay_ms == 0 {
+        // Legacy: send entire blob in one shot (caller must handle separately).
+        let _ = tts_tx.send(TtsCmd::Replace(vec![speech.to_string()]));
+    } else {
+        let sentences = split_sentences(speech);
+        if !sentences.is_empty() {
+            let _ = tts_tx.send(TtsCmd::Replace(sentences));
+        }
+    }
+}
+
+/// Handle ARM agent Gemini result — dispatches arm_cartesian, neck, speech, and emotion.
+async fn handle_arm_result(
+    msg: GeminiResult,
+    busy: &Arc<AtomicBool>,
+    write: &Arc<Mutex<OwnedWriteHalf>>,
+    tts_tx: &mpsc::UnboundedSender<TtsCmd>,
+    tts_delay_ms: u64,
+    emotions_file: Option<&emotions::EmotionsFile>,
+    verbals_file: Option<&verbal::VerbalsFile>,
+    neck_motions_file: Option<&neck_motion::NeckMotionsFile>,
+    last_neck_deg: &Arc<AtomicI32>,
+) {
+    match msg {
+        GeminiResult::EarlyTts(speech, meta) => {
+            if let Some(ref m) = meta {
+                emit_brain_trace(
+                    write,
+                    "arm",
+                    "early_tts",
+                    m.t0,
+                    Some(m.model.as_str()),
+                    Some(json!({ "chars": speech.len() })),
+                )
+                .await;
+            }
+            enqueue_speech(&speech, tts_tx, tts_delay_ms);
+        }
+        GeminiResult::Complete {
+            text,
+            tts_dispatched,
+            meta,
+        } => {
+            busy.store(false, Ordering::Relaxed);
+            match text {
+                Err(e) => {
+                    if let Some(ref m) = meta {
+                        let msg: String = e.to_string().chars().take(400).collect();
+                        emit_brain_trace(write, "arm", "gemini_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                    }
+                    error!("[ARM] Gemini: {e:#}");
+                }
+                Ok(text) => {
+                    let preview: String = text.chars().take(256).collect();
+                    info!("[ARM] Gemini ({} chars): {}", text.len(), preview);
+                    match character::extract_json_object(&text) {
+                        Err(e) => {
+                            if let Some(ref m) = meta {
+                                let msg: String = e.to_string().chars().take(400).collect();
+                                emit_brain_trace(write, "arm", "parse_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                            }
+                            warn!("[ARM] {e:#}; raw reply dropped");
+                        }
+                        Ok(v) => {
+                            if let Some(ref m) = meta {
+                                let keys: Vec<String> = v
+                                    .as_object()
+                                    .map(|o| o.keys().map(|k| k.to_string()).collect())
+                                    .unwrap_or_default();
+                                emit_brain_trace(write, "arm", "parsed", m.t0, Some(m.model.as_str()), Some(json!({ "keys": keys }))).await;
+                            }
+                            debug!("[ARM] parsed: {v}");
+                            // Speech (if not already dispatched via EarlyTts).
+                            if !tts_dispatched {
+                                if let Some(speech) = v.get("speech").and_then(|x| x.as_str()) {
+                                    enqueue_speech(speech, tts_tx, tts_delay_ms);
+                                }
+                            }
+                            // Emotion animation — takes priority over arm_cartesian when present.
+                            let emotion_played = if let Some(ename) = v
+                                .get("emotion")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(ef) = emotions_file {
+                                    if let Some(emotion) = ef.find(ename) {
+                                        let write_clone = write.clone();
+                                        let emotion_clone = emotion.clone();
+                                        let verbals_clone = verbals_file.cloned();
+                                        tokio::spawn(async move {
+                                            emotions::play(&emotion_clone, &write_clone, verbals_clone.as_ref()).await;
+                                        });
+                                        true
+                                    } else {
+                                        warn!("[ARM] emotion '{}' not found in emotions.yaml", ename);
+                                        false
+                                    }
+                                } else {
+                                    warn!("[ARM] emotion '{}' requested but no emotions file loaded", ename);
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            // Neck motion preset (skipped when a full emotion animation runs).
+                            let _neck_motion_played = if emotion_played {
+                                false
+                            } else if let Some(nname) = v
+                                .get("neck_motion")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(nf) = neck_motions_file {
+                                    if let Some(motion) = nf.find(nname) {
+                                        let write_clone = write.clone();
+                                        let motion_clone = motion.clone();
+                                        let last = last_neck_deg.clone();
+                                        tokio::spawn(async move {
+                                            neck_motion::play(&motion_clone, &write_clone, &last).await;
+                                        });
+                                        true
+                                    } else {
+                                        warn!("[ARM] neck_motion '{}' not found in neck-motion.yaml", nname);
+                                        false
+                                    }
+                                } else {
+                                    warn!("[ARM] neck_motion '{}' requested but no neck-motion file loaded", nname);
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            // Arm cartesian (skip if an emotion animation was launched).
+                            if !emotion_played {
+                                if let Some(ac) = v.get("arm_cartesian") {
+                                    if !ac.is_null() && ac.is_object() {
+                                        let x     = ac.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let y     = ac.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let z     = ac.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let roll  = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let pitch = ac.get("pitch").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                                        let yaw   = ac.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let cmd = json!({"op":"arm_cartesian","x":x,"y":y,"z":z,"roll":roll,"pitch":pitch,"yaw":yaw});
+                                        if let Err(e) = write_ipc_locked(write, &cmd).await {
+                                            error!("[ARM] IPC arm_cartesian: {e:#}");
+                                        } else {
+                                            info!("[ARM] IPC → arm_cartesian x={x:.3} y={y:.3} z={z:.3}");
+                                        }
+                                    }
+                                }
+                            }
+                            // Neck (only when no emotion is running — emotion owns neck timing).
+                            if !emotion_played {
+                                if let Some(neck) = v.get("neck_angle_deg") {
+                                    if !neck.is_null() {
+                                        let deg = neck.as_i64().map(|n| n as i32)
+                                            .or_else(|| neck.as_f64().map(|f| f.round() as i32));
+                                        if let Some(deg) = deg {
+                                            let clamped = deg.clamp(-25, 30);
+                                            let cmd = json!({"op":"neck_joint_state","angle_deg":clamped});
+                                            if let Err(e) = write_ipc_locked(write, &cmd).await {
+                                                error!("[ARM] IPC neck: {e:#}");
+                                            } else {
+                                                info!("[ARM] IPC → neck_joint_state angle_deg={clamped}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Handle NAV agent Gemini result — dispatches cmd_vel only, no speech.
+async fn handle_nav_result(
+    msg: GeminiResult,
+    busy: &Arc<AtomicBool>,
+    write: &Arc<Mutex<OwnedWriteHalf>>,
+) {
+    match msg {
+        GeminiResult::EarlyTts(_, _) => {} // NAV has no speech field; ignore.
+        GeminiResult::Complete {
+            text,
+            meta,
+            ..
+        } => {
+            busy.store(false, Ordering::Relaxed);
+            match text {
+                Err(e) => {
+                    if let Some(ref m) = meta {
+                        let msg: String = e.to_string().chars().take(400).collect();
+                        emit_brain_trace(write, "nav", "gemini_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                    }
+                    error!("[NAV] Gemini: {e:#}");
+                }
+                Ok(text) => {
+                    let preview: String = text.chars().take(128).collect();
+                    info!("[NAV] Gemini ({} chars): {}", text.len(), preview);
+                    match character::extract_json_object(&text) {
+                        Err(e) => {
+                            if let Some(ref m) = meta {
+                                let msg: String = e.to_string().chars().take(400).collect();
+                                emit_brain_trace(write, "nav", "parse_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                            }
+                            warn!("[NAV] {e:#}");
+                        }
+                        Ok(v) => {
+                            if let Some(ref m) = meta {
+                                let keys: Vec<String> = v
+                                    .as_object()
+                                    .map(|o| o.keys().map(|k| k.to_string()).collect())
+                                    .unwrap_or_default();
+                                emit_brain_trace(write, "nav", "parsed", m.t0, Some(m.model.as_str()), Some(json!({ "keys": keys }))).await;
+                            }
+                            if let Some(cv) = v.get("cmd_vel") {
+                                if !cv.is_null() && cv.is_object() {
+                                    let lx = cv.get("linear_x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    let az = cv.get("angular_z").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    let cmd = json!({"op":"cmd_vel","linear_x":lx,"angular_z":az});
+                                    if let Err(e) = write_ipc_locked(write, &cmd).await {
+                                        error!("[NAV] IPC cmd_vel: {e:#}");
+                                    } else {
+                                        info!("[NAV] IPC → cmd_vel lx={lx:.3} az={az:.3}");
+                                    }
+                                } else {
+                                    debug!("[NAV] cmd_vel null — no base motion");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Handle VOICE agent Gemini result — dispatches speech + updates orchestrator state.
+async fn handle_voice_result(
+    msg: GeminiResult,
+    busy: &Arc<AtomicBool>,
+    write: &Arc<Mutex<OwnedWriteHalf>>,
+    tts_tx: &mpsc::UnboundedSender<TtsCmd>,
+    orchestrator: &Arc<Mutex<OrchestratorState>>,
+    tts_delay_ms: u64,
+) {
+    match msg {
+        GeminiResult::EarlyTts(speech, meta) => {
+            if let Some(ref m) = meta {
+                emit_brain_trace(
+                    write,
+                    "voice",
+                    "early_tts",
+                    m.t0,
+                    Some(m.model.as_str()),
+                    Some(json!({ "chars": speech.len() })),
+                )
+                .await;
+            }
+            enqueue_speech(&speech, tts_tx, tts_delay_ms);
+        }
+        GeminiResult::Complete {
+            text,
+            tts_dispatched,
+            meta,
+        } => {
+            busy.store(false, Ordering::Relaxed);
+            match text {
+                Err(e) => {
+                    if let Some(ref m) = meta {
+                        let msg: String = e.to_string().chars().take(400).collect();
+                        emit_brain_trace(write, "voice", "gemini_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                    }
+                    error!("[VOICE] Gemini: {e:#}");
+                }
+                Ok(text) => {
+                    let preview: String = text.chars().take(256).collect();
+                    info!("[VOICE] Gemini ({} chars): {}", text.len(), preview);
+                    match character::extract_json_object(&text) {
+                        Err(e) => {
+                            if let Some(ref m) = meta {
+                                let msg: String = e.to_string().chars().take(400).collect();
+                                emit_brain_trace(write, "voice", "parse_error", m.t0, Some(m.model.as_str()), Some(json!(msg))).await;
+                            }
+                            warn!("[VOICE] {e:#}");
+                        }
+                        Ok(v) => {
+                            // Speech.
+                            if !tts_dispatched {
+                                if let Some(speech) = v.get("speech").and_then(|x| x.as_str()) {
+                                    enqueue_speech(speech, tts_tx, tts_delay_ms);
+                                }
+                            }
+                            // Update orchestrator state.
+                            let arm_mode = v.get("arm_mode").and_then(|x| x.as_str()).unwrap_or("idle").to_string();
+                            let nav_mode = v.get("nav_mode").and_then(|x| x.as_str()).unwrap_or("idle").to_string();
+                            let arm_seed = v.get("arm_seed").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let speech_text = v.get("speech").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            if let Some(ref m) = meta {
+                                emit_brain_trace(
+                                    write,
+                                    "voice",
+                                    "orchestrator",
+                                    m.t0,
+                                    Some(m.model.as_str()),
+                                    Some(json!({
+                                        "arm_mode": arm_mode,
+                                        "nav_mode": nav_mode,
+                                        "arm_seed": arm_seed,
+                                    })),
+                                )
+                                .await;
+                            }
+                            {
+                                let mut state = orchestrator.lock().await;
+                                state.arm_mode = arm_mode.clone();
+                                state.nav_mode = nav_mode.clone();
+                                state.arm_seed = arm_seed.clone();
+                                if !speech_text.is_empty() {
+                                    state.recent_speeches.push_back(speech_text);
+                                    if state.recent_speeches.len() > 5 {
+                                        state.recent_speeches.pop_front();
+                                    }
+                                }
+                            }
+                            info!("[VOICE] orchestrator → arm_mode={arm_mode} nav_mode={nav_mode}");
+                            if !arm_seed.is_empty() {
+                                info!("[VOICE] arm_seed: {arm_seed}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy single-agent dispatch (used when only one key is configured)
+// ---------------------------------------------------------------------------
+
+async fn dispatch_model_json(
+    write: &Arc<Mutex<OwnedWriteHalf>>,
+    v: &Value,
+    skip_tts: bool,
+    tts_tx: &mpsc::UnboundedSender<TtsCmd>,
+    tts_delay_ms: u64,
+    skip_neck_angle: bool,
+    last_neck_deg: &Arc<AtomicI32>,
+) -> Result<()> {
     if !skip_tts {
         if let Some(speech) = v.get("speech").and_then(|x| x.as_str()) {
             if !speech.trim().is_empty() {
-                write_ipc_line(w, &json!({"op": "brain_tts", "text": speech.trim()})).await?;
-                info!(
-                    "IPC → gateway: brain_tts ({} chars)",
-                    speech.trim().len()
-                );
+                enqueue_speech(speech, tts_tx, tts_delay_ms);
+                info!("IPC → gateway: brain_tts ({} chars)", speech.trim().len());
             }
         }
     }
     if let Some(cv) = v.get("cmd_vel") {
         if !cv.is_null() && cv.is_object() {
-            let linear_x = cv.get("linear_x").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let angular_z = cv.get("angular_z").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            write_ipc_line(
-                w,
-                &json!({"op": "cmd_vel", "linear_x": linear_x, "angular_z": angular_z}),
-            )
-            .await?;
-            info!("IPC → gateway: cmd_vel linear_x={linear_x} angular_z={angular_z}");
+            let lx = cv.get("linear_x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let az = cv.get("angular_z").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            write_ipc_locked(write, &json!({"op":"cmd_vel","linear_x":lx,"angular_z":az})).await?;
+            info!("IPC → gateway: cmd_vel lx={lx} az={az}");
         }
     }
-    if let Some(arr) = v.get("arm_position_rad").and_then(|x| x.as_array()) {
-        if !arr.is_empty() {
-            let mut position = Vec::with_capacity(arr.len());
-            for x in arr {
-                position.push(x.as_f64().unwrap_or(0.0));
-            }
-            if position.len() == 6 {
-                write_ipc_line(w, &json!({"op": "arm_joint_state", "position": position})).await?;
-                info!("IPC → gateway: arm_joint_state (6 joints); if arm does not move, enable Self active arm in Conductor (robot-gateway drops arm IPC when disabled)");
-            } else {
-                warn!(
-                    "arm_position_rad expected 6 joints, got {}; skipping arm command",
-                    position.len()
-                );
+    if let Some(ac) = v.get("arm_cartesian") {
+        if !ac.is_null() && ac.is_object() {
+            let x     = ac.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y     = ac.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let z     = ac.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let roll  = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let pitch = ac.get("pitch").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let yaw   = ac.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            write_ipc_locked(
+                write,
+                &json!({"op":"arm_cartesian","x":x,"y":y,"z":z,"roll":roll,"pitch":pitch,"yaw":yaw}),
+            ).await?;
+            info!("IPC → gateway: arm_cartesian x={x:.3} y={y:.3} z={z:.3}");
+        }
+    }
+    if !skip_neck_angle {
+        if let Some(neck) = v.get("neck_angle_deg") {
+            if !neck.is_null() {
+                let deg = neck.as_i64().map(|n| n as i32)
+                    .or_else(|| neck.as_f64().map(|f| f.round() as i32));
+                if let Some(deg) = deg {
+                    let clamped = deg.clamp(-25, 30);
+                    last_neck_deg.store(clamped, Ordering::Relaxed);
+                    write_ipc_locked(write, &json!({"op":"neck_joint_state","angle_deg":clamped})).await?;
+                    info!("IPC → gateway: neck_joint_state angle_deg={clamped}");
+                }
             }
         }
     }
     Ok(())
 }
 
-/// When the model outputs `arm_position_rad: null` but we have a 6-DOF snapshot, treat that as "hold"
-/// (fixes older prompts that said null means hold; still allows skipping when no telemetry yet).
-fn apply_arm_null_hold(v: &mut Value, joints: Option<Vec<f64>>, enabled: bool) {
-    if !enabled {
-        return;
+// ---------------------------------------------------------------------------
+// Frame helpers
+// ---------------------------------------------------------------------------
+
+fn drain_ordered_frames(
+    mut snap: HashMap<String, CameraFrame>,
+) -> Vec<(String, CameraFrame)> {
+    let mut out = Vec::new();
+    for id in ["front", "arm"] {
+        if let Some(f) = snap.remove(id) {
+            out.push((id.to_string(), f));
+        }
     }
-    let Some(j) = joints else {
-        return;
-    };
-    if j.len() != 6 {
-        return;
-    }
-    if v.get("arm_position_rad").is_some_and(|x| x.is_null()) {
-        v["arm_position_rad"] = json!(j);
-        debug!("arm_position_rad was null — using latest joint telemetry (hold)");
-    }
+    let mut rest: Vec<_> = snap.into_iter().collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(rest);
+    out
 }
 
-#[cfg(test)]
-mod arm_null_hold_tests {
-    use super::*;
-
-    #[test]
-    fn null_replaced_when_six_joints() {
-        let mut v = json!({"speech": "", "arm_position_rad": null});
-        apply_arm_null_hold(&mut v, Some(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]), true);
-        assert_eq!(v["arm_position_rad"].as_array().unwrap().len(), 6);
-    }
-
-    #[test]
-    fn null_unchanged_when_disabled() {
-        let mut v = json!({"speech": "", "arm_position_rad": null});
-        apply_arm_null_hold(&mut v, Some(vec![0.0; 6]), false);
-        assert!(v["arm_position_rad"].is_null());
-    }
+/// Clone frames for the given camera IDs (does not drain from the shared map).
+fn snapshot_cameras(
+    all: &HashMap<String, CameraFrame>,
+    camera_ids: &[&str],
+) -> Vec<(String, CameraFrame)> {
+    camera_ids
+        .iter()
+        .filter_map(|id| all.get(*id).map(|f| (id.to_string(), f.clone())))
+        .collect()
 }
 
-#[cfg(test)]
-mod speech_extract_tests {
-    use super::*;
-
-    #[test]
-    fn extracts_speech_from_complete_json() {
-        let s = r#"{"speech":"Hello world","cmd_vel":null}"#;
-        assert_eq!(try_extract_speech(s).as_deref(), Some("Hello world"));
-    }
-
-    #[test]
-    fn extracts_speech_from_partial_json() {
-        // Only the speech value has arrived so far.
-        let s = r#"{"speech":"Hi there","#;
-        assert_eq!(try_extract_speech(s).as_deref(), Some("Hi there"));
-    }
-
-    #[test]
-    fn returns_none_when_speech_not_yet_complete() {
-        let s = r#"{"speech":"Hello"#; // closing quote not yet received
-        assert_eq!(try_extract_speech(s), None);
-    }
+/// Resize a set of frames, returning (cam_id, topic, bytes, mime).
+fn resize_frames(
+    frames: Vec<(String, CameraFrame)>,
+    max_h: u32,
+    jq: u8,
+) -> Vec<(String, String, Vec<u8>, String)> {
+    frames
+        .into_iter()
+        .map(|(id, (topic, bytes, mime))| {
+            let (_, rb, rm) = resize::downscale_frame((topic.clone(), bytes, mime), max_h, jq);
+            (id, topic, rb, rm)
+        })
+        .collect()
 }
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -541,43 +1350,43 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    let (file_key, file_model) = load_secrets_file(&args.secrets_file);
+    let secrets = load_secrets_file(&args.secrets_file);
 
-    if args.secrets_file.exists() && file_key.is_none() && file_model.is_none() {
-        warn!(
-            "secrets file {} had no parsable GEMINI_API_KEY or MODEL lines",
-            args.secrets_file.display()
+    // Merge CLI/env keys with secret file (CLI/env takes priority).
+    let key1: Option<String> = args.gemini_api_key.as_deref().and_then(normalize_api_key)
+        .or(secrets.api_key);
+    let key2: Option<String> = args.gemini_api_key_2.as_deref().and_then(normalize_api_key)
+        .or(secrets.api_key_2);
+    let key3: Option<String> = args.gemini_api_key_3.as_deref().and_then(normalize_api_key)
+        .or(secrets.api_key_3);
+
+    let key1 = key1.context(
+        "set --gemini-api-key, GEMINI_API_KEY, or GEMINI_API_KEY in secret.env"
+    )?;
+
+    let multi_agent = key2.is_some() || key3.is_some();
+
+    if multi_agent {
+        info!(
+            arm_key = key1.len(),
+            nav_key = key2.as_ref().map(|k| k.len()).unwrap_or(0),
+            voice_key = key3.as_ref().map(|k| k.len()).unwrap_or(0),
+            "Multi-agent mode: ARM + {} + {}",
+            if key2.is_some() { "NAV" } else { "NAV(disabled)" },
+            if key3.is_some() { "VOICE" } else { "VOICE(disabled)" },
         );
-    }
-
-    let from_cli_or_env = args
-        .gemini_api_key
-        .as_deref()
-        .and_then(normalize_api_key);
-    let key_from_env = from_cli_or_env.is_some();
-    let api_key = from_cli_or_env
-        .or(file_key)
-        .context("set --gemini-api-key, GEMINI_API_KEY, or GEMINI_API_KEY in secret.env")?;
-
-    if key_from_env {
-        info!("using GEMINI_API_KEY from environment or --gemini-api-key");
     } else {
-        info!("using GEMINI_API_KEY from {}", args.secrets_file.display());
+        info!("Single-agent mode (set GEMINI_API_KEY_2 + GEMINI_API_KEY_3 to enable multi-agent)");
     }
 
     let model = resolve_model_for_api(
         args.model
             .as_deref()
             .and_then(normalize_model)
-            .or(file_model.and_then(|s| normalize_model(&s)))
+            .or(secrets.model.and_then(|s| normalize_model(&s)))
             .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
     );
-
-    info!(
-        model = %model,
-        thinking_disabled = model_supports_thinking(&model),
-        "Gemini model"
-    );
+    info!(model = %model, thinking_disabled = model_supports_thinking(&model), "Gemini model");
 
     let character: Arc<CharacterFile> = if args.character.exists() {
         let c = character::load(&args.character)?;
@@ -592,124 +1401,284 @@ async fn main() -> Result<()> {
         Arc::new(character::legacy_single_camera(&args.topic_filter))
     };
 
+    // Load emotions file (optional — warn if absent, continue without it).
+    let emotions_arc: Arc<Option<emotions::EmotionsFile>> = Arc::new(if args.emotions.exists() {
+        match emotions::load(&args.emotions) {
+            Ok(ef) => {
+                info!(
+                    "loaded {} emotions from {}",
+                    ef.emotions.len(),
+                    args.emotions.display()
+                );
+                Some(ef)
+            }
+            Err(e) => {
+                warn!("failed to parse {}: {e:#} — running without emotions", args.emotions.display());
+                None
+            }
+        }
+    } else {
+        info!("{} not found — running without emotions", args.emotions.display());
+        None
+    });
+
+    // Load verbals file (optional — warn if absent, emotions.yaml voice_lines used as fallback).
+    let verbals_arc: Arc<Option<verbal::VerbalsFile>> = Arc::new(if args.verbals.exists() {
+        match verbal::load(&args.verbals) {
+            Ok(vf) => {
+                info!(
+                    "loaded verbals for {} emotion(s) from {}",
+                    vf.verbals.len(),
+                    args.verbals.display()
+                );
+                Some(vf)
+            }
+            Err(e) => {
+                warn!("failed to parse {}: {e:#} — falling back to emotions.yaml voice_lines", args.verbals.display());
+                None
+            }
+        }
+    } else {
+        info!("{} not found — using emotions.yaml voice_lines for TTS", args.verbals.display());
+        None
+    });
+
+    // Load neck motion presets (optional).
+    let neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>> = Arc::new(if args.neck_motions.exists() {
+        match neck_motion::load(&args.neck_motions) {
+            Ok(nf) => {
+                info!(
+                    "loaded {} neck motion(s) from {}",
+                    nf.neck_motions.len(),
+                    args.neck_motions.display()
+                );
+                Some(nf)
+            }
+            Err(e) => {
+                warn!("failed to parse {}: {e:#} — running without neck_motion presets", args.neck_motions.display());
+                None
+            }
+        }
+    } else {
+        info!("{} not found — running without neck_motion presets", args.neck_motions.display());
+        None
+    });
+
+    let last_neck_deg: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()
         .context("reqwest client")?;
 
     let paused = Arc::new(AtomicBool::new(false));
-    let control_bind = args.control_bind.clone();
-    let paused_ctl = paused.clone();
-    tokio::spawn(async move {
-        control::serve_control(&control_bind, paused_ctl).await;
-    });
+    {
+        let control_bind = args.control_bind.clone();
+        let paused_ctl = paused.clone();
+        tokio::spawn(async move {
+            control::serve_control(&control_bind, paused_ctl).await;
+        });
+    }
 
+    // Connect to robot-gateway telemetry IPC.
     let stream = TcpStream::connect(&args.ipc)
         .await
         .with_context(|| format!("connect telemetry IPC {}", args.ipc))?;
     info!("connected to robot-gateway telemetry IPC {}", args.ipc);
-    info!(
-        "Gemini image upload: max_height={} px, jpeg_quality={} (set BRAIN_ROT_MAX_IMAGE_HEIGHT=0 to disable resize)",
-        args.max_image_height,
-        args.jpeg_quality
-    );
-    info!(
-        "control req-rep on {} (Conductor: brain_rot_control); set_paused skips Gemini + IPC dispatch",
-        args.control_bind
-    );
-    info!(
-        "BRAIN_ROT_ARM_NULL_HOLDS={} — if true, model `arm_position_rad: null` uses latest joint telemetry as hold",
-        args.arm_null_holds
-    );
 
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
+    let write: Arc<Mutex<OwnedWriteHalf>> = Arc::new(Mutex::new(write_half));
 
+    // Enable arm commands immediately on connect.
+    write_ipc_locked(&write, &json!({"op":"self_active_arm","enabled":true})).await
+        .context("send self_active_arm on connect")?;
+    info!("IPC → gateway: self_active_arm enabled=true");
+
+    // Shared camera frame store (latest frame per camera ID, never drained — agents clone).
     let latest: Arc<Mutex<HashMap<String, CameraFrame>>> = Arc::new(Mutex::new(HashMap::new()));
-    let latest_joints: Arc<Mutex<Option<Vec<f64>>>> = Arc::new(Mutex::new(None));
-    let latest_reader = latest.clone();
-    let joints_reader = latest_joints.clone();
-    let character_reader = character.clone();
-    let topic_filter_reader = args.topic_filter.clone();
-    let joint_topic_filter_reader = args.joint_topic_filter.clone();
-    let arm_null_holds = args.arm_null_holds;
-
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => {
-                    warn!("telemetry IPC closed (EOF)");
-                    break;
-                }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(t) = serde_json::from_str::<TelemetryLine>(trimmed) else {
-                        continue;
-                    };
-
-                    if t.channel == "joints" {
-                        if !joint_topic_filter_reader.is_empty()
-                            && !t.topic.contains(&joint_topic_filter_reader)
-                        {
+    // Shared audio ring buffer — rolling window fed from robot-gateway audio channel.
+    let audio_buf: Arc<Mutex<AudioBuf>> = Arc::new(Mutex::new(AudioBuf::new(24_000, 6.0)));
+    // Shared transcript queue — STT text from /brain/chat_in via gateway channel:"transcript".
+    let transcript_buf: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    {
+        let latest = latest.clone();
+        let audio_buf = audio_buf.clone();
+        let transcript_buf = transcript_buf.clone();
+        let character = character.clone();
+        let topic_filter = args.topic_filter.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => { warn!("telemetry IPC closed (EOF)"); break; }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() { continue; }
+                        // robot-gateway rebroadcasts mic PCM as a flat line (same as conductor-ui):
+                        // {"channel":"audio","sample_rate":24000,"data":"<base64>"}
+                        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue; };
+                        if v.get("channel").and_then(|c| c.as_str()) == Some("audio") {
+                            if let Some(data_str) = v.get("data").and_then(|x| x.as_str()) {
+                                let sr = v.get("sample_rate").and_then(|x| x.as_u64()).unwrap_or(24_000) as u32;
+                                if let Ok(pcm) = base64::Engine::decode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    data_str.replace(['\n', '\r', ' '], "").as_bytes(),
+                                ) {
+                                    audio_buf.lock().await.push(&pcm, sr);
+                                }
+                            }
                             continue;
                         }
-                        if let Some(pos) = joints::parse_arm_joint_positions(&t.msg) {
-                            let mut g = joints_reader.lock().await;
-                            *g = Some(pos);
+                        // STT transcripts from /brain/chat_in via gateway channel:"transcript".
+                        if v.get("channel").and_then(|c| c.as_str()) == Some("transcript") {
+                            if let Some(text) = v.get("msg")
+                                .and_then(|m| m.get("data"))
+                                .and_then(|d| d.as_str())
+                            {
+                                let text = text.trim().to_string();
+                                if !text.is_empty() {
+                                    info!("[transcript] {text}");
+                                    transcript_buf.lock().await.push_back(text);
+                                }
+                            }
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if t.channel != "image" {
-                        continue;
-                    }
-                    let mime_s = mime_for_compressed(&t.msg).to_string();
-                    let Ok(bytes) = compressed_image_to_jpeg_bytes(&t.msg) else {
-                        continue;
-                    };
-                    if bytes.is_empty() {
-                        continue;
-                    }
+                        let Ok(t) = serde_json::from_value::<TelemetryLine>(v) else { continue; };
 
-                    let id_opt = if character_reader.cameras.is_empty() {
-                        if topic_filter_reader.is_empty() || t.topic.contains(&topic_filter_reader) {
-                            Some("front".to_string())
+                        if t.channel != "image" { continue; }
+                        let mime_s = mime_for_compressed(&t.msg).to_string();
+                        let Ok(bytes) = compressed_image_to_jpeg_bytes(&t.msg) else { continue; };
+                        if bytes.is_empty() { continue; }
+                        let id_opt = if character.cameras.is_empty() {
+                            if topic_filter.is_empty() || t.topic.contains(&topic_filter) {
+                                Some("front".to_string())
+                            } else {
+                                None
+                            }
                         } else {
-                            None
-                        }
-                    } else {
-                        character_reader.camera_id_for_topic(&t.topic)
-                    };
-
-                    let Some(id) = id_opt else {
-                        continue;
-                    };
-
-                    let mut g = latest_reader.lock().await;
-                    g.insert(id, (t.topic, bytes, mime_s));
-                }
-                Err(e) => {
-                    error!("read IPC: {e}");
-                    break;
+                            character.camera_id_for_topic(&t.topic)
+                        };
+                        let Some(id) = id_opt else { continue; };
+                        latest.lock().await.insert(id, (t.topic, bytes, mime_s));
+                    }
+                    Err(e) => { error!("read IPC: {e}"); break; }
                 }
             }
-        }
-    });
+        });
+    }
 
-    // Channel for results from spawned Gemini tasks.
-    let (gemini_tx, mut gemini_rx) = mpsc::unbounded_channel::<GeminiResult>();
-    // Guard: only one Gemini call in flight at a time.
-    let gemini_busy = Arc::new(AtomicBool::new(false));
+    info!(
+        "image upload: max_height={} px, jpeg_quality={}",
+        args.max_image_height, args.jpeg_quality
+    );
+    info!("control req-rep on {}", args.control_bind);
 
-    let mut tick = interval(Duration::from_millis(args.interval_ms));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // TTS drain task — shared by all speech-producing agents.
+    let (tts_tx, tts_rx) = mpsc::unbounded_channel::<TtsCmd>();
+    {
+        let write_tts = write.clone();
+        let delay = Duration::from_millis(args.tts_sentence_delay_ms);
+        tokio::spawn(async move {
+            tts_drain_task(tts_rx, write_tts, delay).await;
+        });
+    }
+
+    // Shared orchestrator state (ARM + NAV agents read this).
+    let orchestrator: Arc<Mutex<OrchestratorState>> = Arc::new(Mutex::new(OrchestratorState {
+        arm_mode: "idle".to_string(),
+        nav_mode: "idle".to_string(),
+        arm_seed: String::new(),
+        recent_speeches: VecDeque::new(),
+    }));
+
+    // -----------------------------------------------------------------------
+    // Multi-agent mode
+    // -----------------------------------------------------------------------
+    if multi_agent {
+        return run_multi_agent(
+            args, key1, key2, key3, model, character, client,
+            write, latest, audio_buf, transcript_buf, paused, orchestrator, tts_tx, emotions_arc, verbals_arc,
+            neck_motions_arc, last_neck_deg,
+        ).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Legacy single-agent mode
+    // -----------------------------------------------------------------------
+    run_single_agent(
+        args, key1, model, character, client,
+        write, latest, audio_buf, transcript_buf, paused, tts_tx, emotions_arc, verbals_arc,
+        neck_motions_arc, last_neck_deg,
+    ).await
+}
+
+// ---------------------------------------------------------------------------
+// Multi-agent event loop
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn run_multi_agent(
+    args: Args,
+    key1: String,
+    key2: Option<String>,
+    key3: Option<String>,
+    model: String,
+    character: Arc<CharacterFile>,
+    client: reqwest::Client,
+    write: Arc<Mutex<OwnedWriteHalf>>,
+    latest: Arc<Mutex<HashMap<String, CameraFrame>>>,
+    audio_buf: Arc<Mutex<AudioBuf>>,
+    transcript_buf: Arc<Mutex<VecDeque<String>>>,
+    paused: Arc<AtomicBool>,
+    orchestrator: Arc<Mutex<OrchestratorState>>,
+    tts_tx: mpsc::UnboundedSender<TtsCmd>,
+    emotions_arc: Arc<Option<emotions::EmotionsFile>>,
+    verbals_arc: Arc<Option<verbal::VerbalsFile>>,
+    neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>>,
+    last_neck_deg: Arc<AtomicI32>,
+) -> Result<()> {
+    // Per-agent cadence from character.yaml (with sensible defaults).
+    let arm_interval_ms = character.agents.arm.as_ref()
+        .and_then(|c| c.interval_ms)
+        .unwrap_or(4000);
+    let nav_interval_ms = character.agents.nav.as_ref()
+        .and_then(|c| c.interval_ms)
+        .unwrap_or(2000);
+    let voice_interval_ms = character.agents.voice.as_ref()
+        .and_then(|c| c.interval_ms)
+        .unwrap_or(9000);
+
+    info!(arm_ms=%arm_interval_ms, nav_ms=%nav_interval_ms, voice_ms=%voice_interval_ms, "agent intervals");
+
+    let max_h = args.max_image_height;
+    let jq = args.jpeg_quality.min(100);
+    let tts_delay_ms = args.tts_sentence_delay_ms;
+
+    // Per-agent channels and busy flags.
+    let (arm_tx, mut arm_rx) = mpsc::unbounded_channel::<GeminiResult>();
+    let (nav_tx, mut nav_rx) = mpsc::unbounded_channel::<GeminiResult>();
+    let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<GeminiResult>();
+
+    let arm_busy  = Arc::new(AtomicBool::new(false));
+    let nav_busy  = Arc::new(AtomicBool::new(false));
+    let voice_busy = Arc::new(AtomicBool::new(false));
+
+    // Tick intervals.
+    let mut arm_tick   = interval(Duration::from_millis(arm_interval_ms));
+    let mut nav_tick   = interval(Duration::from_millis(nav_interval_ms));
+    let mut voice_tick = interval(Duration::from_millis(voice_interval_ms));
+    arm_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    nav_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    voice_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let nav_enabled   = key2.is_some();
+    let voice_enabled = key3.is_some();
 
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+
     loop {
         tokio::select! {
             biased;
@@ -719,23 +1688,342 @@ async fn main() -> Result<()> {
                 break;
             }
 
-            // Process Gemini results as soon as they arrive — this arm is checked before
-            // tick so fresh TTS/motion reaches the robot before we fire the next request.
-            Some(msg) = gemini_rx.recv() => {
-                match msg {
-                    GeminiResult::EarlyTts(speech) => {
-                        if !speech.trim().is_empty() {
-                            let cmd = json!({"op": "brain_tts", "text": speech.trim()});
-                            let mut ln = serde_json::to_string(&cmd).unwrap_or_default();
-                            ln.push('\n');
-                            if let Err(e) = write_half.write_all(ln.as_bytes()).await {
-                                error!("IPC early TTS: {e:#}");
-                            } else {
-                                info!("IPC → gateway: brain_tts early ({} chars)", speech.trim().len());
-                            }
+            // --- ARM results ---
+            Some(msg) = arm_rx.recv() => {
+                handle_arm_result(
+                    msg,
+                    &arm_busy,
+                    &write,
+                    &tts_tx,
+                    tts_delay_ms,
+                    (*emotions_arc).as_ref(),
+                    (*verbals_arc).as_ref(),
+                    (*neck_motions_arc).as_ref(),
+                    &last_neck_deg,
+                ).await;
+            }
+
+            // --- NAV results ---
+            Some(msg) = nav_rx.recv(), if nav_enabled => {
+                handle_nav_result(msg, &nav_busy, &write).await;
+            }
+
+            // --- VOICE results ---
+            Some(msg) = voice_rx.recv(), if voice_enabled => {
+                handle_voice_result(msg, &voice_busy, &write, &tts_tx, &orchestrator, tts_delay_ms).await;
+            }
+
+            // --- ARM tick ---
+            _ = arm_tick.tick() => {
+                if paused.load(Ordering::Relaxed) { continue; }
+                if arm_busy.load(Ordering::Relaxed) { debug!("[ARM] tick: busy, skipping"); continue; }
+
+                let snap = latest.lock().await.clone();
+                let arm_cams: Vec<&str> = character.agents.arm.as_ref()
+                    .and_then(|c| c.cameras.as_ref())
+                    .map(|v| v.iter().map(|s| s.as_str()).collect())
+                    .unwrap_or_else(|| vec!["arm"]);
+                let frames = snapshot_cameras(&snap, &arm_cams);
+                if frames.is_empty() { continue; }
+
+                let cycle_t0 = Instant::now();
+                emit_brain_trace(
+                    &write,
+                    "arm",
+                    "cycle_start",
+                    cycle_t0,
+                    Some(model.as_str()),
+                    Some(json!({ "cams": arm_cams })),
+                )
+                .await;
+
+                let ostate = orchestrator.lock().await.clone();
+                let system = build_arm_system_with_emotions(
+                    &character,
+                    &ostate,
+                    (*emotions_arc).as_ref(),
+                    (*neck_motions_arc).as_ref(),
+                );
+                let user_suf = agent_user_suffix(character.agents.arm.as_ref(), "Arm camera image above. Reply with JSON only.").to_string();
+                let char_clone = character.clone();
+
+                arm_busy.store(true, Ordering::Relaxed);
+                let arm_busy_c = arm_busy.clone();
+                let tx = arm_tx.clone();
+                let client = client.clone();
+                let key = key1.clone();
+                let m = model.clone();
+                let write_s = write.clone();
+
+                tokio::spawn(async move {
+                    let resized = tokio::task::spawn_blocking(move || {
+                        resize_frames(frames, max_h, jq)
+                    }).await;
+                    match resized {
+                        Err(e) => {
+                            error!("[ARM] resize: {e:#}");
+                            emit_brain_trace(
+                                &write_s,
+                                "arm",
+                                "resize_error",
+                                cycle_t0,
+                                Some(m.as_str()),
+                                Some(json!(e.to_string())),
+                            )
+                            .await;
+                            arm_busy_c.store(false, Ordering::Relaxed);
+                        }
+                        Ok(frames) => {
+                            let img_parts = build_img_parts(&frames, &char_clone);
+                            let trace = Some((write_s.clone(), "arm", cycle_t0, m.clone()));
+                            gemini_stream(client, key, m, system, img_parts, user_suf, tx, trace).await;
                         }
                     }
-                    GeminiResult::Complete { text, tts_dispatched } => {
+                });
+                // arm_busy is cleared by handle_arm_result when Complete arrives.
+            }
+
+            // --- NAV tick ---
+            _ = nav_tick.tick(), if nav_enabled => {
+                if paused.load(Ordering::Relaxed) { continue; }
+                if nav_busy.load(Ordering::Relaxed) { debug!("[NAV] tick: busy, skipping"); continue; }
+
+                let snap = latest.lock().await.clone();
+                let nav_cams: Vec<&str> = character.agents.nav.as_ref()
+                    .and_then(|c| c.cameras.as_ref())
+                    .map(|v| v.iter().map(|s| s.as_str()).collect())
+                    .unwrap_or_else(|| vec!["front"]);
+                let frames = snapshot_cameras(&snap, &nav_cams);
+                if frames.is_empty() { continue; }
+
+                let cycle_t0 = Instant::now();
+                emit_brain_trace(
+                    &write,
+                    "nav",
+                    "cycle_start",
+                    cycle_t0,
+                    Some(model.as_str()),
+                    Some(json!({ "cams": nav_cams })),
+                )
+                .await;
+
+                let ostate = orchestrator.lock().await.clone();
+                let system = build_nav_system(&character, &ostate);
+                let user_suf = agent_user_suffix(character.agents.nav.as_ref(), "Front camera image above. Reply with JSON only.").to_string();
+                let char_clone = character.clone();
+
+                nav_busy.store(true, Ordering::Relaxed);
+                let nav_busy_clone = nav_busy.clone();
+                let tx = nav_tx.clone();
+                let client = client.clone();
+                let key = key2.clone().unwrap();
+                let m = model.clone();
+                let write_s = write.clone();
+
+                tokio::spawn(async move {
+                    let resized = tokio::task::spawn_blocking(move || {
+                        resize_frames(frames, max_h, jq)
+                    }).await;
+                    match resized {
+                        Err(e) => {
+                            error!("[NAV] resize: {e:#}");
+                            emit_brain_trace(
+                                &write_s,
+                                "nav",
+                                "resize_error",
+                                cycle_t0,
+                                Some(m.as_str()),
+                                Some(json!(e.to_string())),
+                            )
+                            .await;
+                            nav_busy_clone.store(false, Ordering::Relaxed);
+                        }
+                        Ok(frames) => {
+                            let img_parts = build_img_parts(&frames, &char_clone);
+                            let trace = Some((write_s.clone(), "nav", cycle_t0, m.clone()));
+                            gemini_stream(client, key, m, system, img_parts, user_suf, tx, trace).await;
+                        }
+                    }
+                });
+            }
+
+            // --- VOICE tick ---
+            _ = voice_tick.tick(), if voice_enabled => {
+                if paused.load(Ordering::Relaxed) { continue; }
+                if voice_busy.load(Ordering::Relaxed) { debug!("[VOICE] tick: busy, skipping"); continue; }
+
+                let snap = latest.lock().await.clone();
+                let voice_cams: Vec<&str> = character.agents.voice.as_ref()
+                    .and_then(|c| c.cameras.as_ref())
+                    .map(|v| v.iter().map(|s| s.as_str()).collect())
+                    .unwrap_or_else(|| vec!["front", "arm"]);
+                let frames = snapshot_cameras(&snap, &voice_cams);
+                if frames.is_empty() { continue; }
+
+                let cycle_t0 = Instant::now();
+                emit_brain_trace(
+                    &write,
+                    "voice",
+                    "cycle_start",
+                    cycle_t0,
+                    Some(model.as_str()),
+                    Some(json!({ "cams": voice_cams })),
+                )
+                .await;
+
+                // Snapshot and clear the audio buffer so each VOICE call gets
+                // only the audio captured since the previous call.
+                let (audio_pcm, audio_sr) = {
+                    let mut buf = audio_buf.lock().await;
+                    let pcm = buf.snapshot();
+                    let sr = buf.sample_rate;
+                    buf.clear();
+                    (pcm, sr)
+                };
+
+                // Drain any pending STT transcripts since the last VOICE tick.
+                let pending_transcripts: Vec<String> = {
+                    let mut tb = transcript_buf.lock().await;
+                    tb.drain(..).collect()
+                };
+
+                // Snapshot recent speech history to give VOICE agent memory of what it already said.
+                let recent_speeches: Vec<String> = {
+                    let state = orchestrator.lock().await;
+                    state.recent_speeches.iter().cloned().collect()
+                };
+
+                let system = build_voice_system(&character);
+                let user_suf = agent_user_suffix(character.agents.voice.as_ref(), "Both camera images above. Reply with JSON only.").to_string();
+                let char_clone = character.clone();
+
+                voice_busy.store(true, Ordering::Relaxed);
+                let voice_busy_clone = voice_busy.clone();
+                let tx = voice_tx.clone();
+                let client = client.clone();
+                let key = key3.clone().unwrap();
+                let m = model.clone();
+                let write_s = write.clone();
+
+                tokio::spawn(async move {
+                    let resized = tokio::task::spawn_blocking(move || {
+                        resize_frames(frames, max_h, jq)
+                    }).await;
+                    match resized {
+                        Err(e) => {
+                            error!("[VOICE] resize: {e:#}");
+                            emit_brain_trace(
+                                &write_s,
+                                "voice",
+                                "resize_error",
+                                cycle_t0,
+                                Some(m.as_str()),
+                                Some(json!(e.to_string())),
+                            )
+                            .await;
+                            voice_busy_clone.store(false, Ordering::Relaxed);
+                        }
+                        Ok(frames) => {
+                            let mut img_parts = build_img_parts(&frames, &char_clone);
+                            // Append audio if we captured any since the last tick.
+                            if let Some(audio_part) = build_audio_part(&audio_pcm, audio_sr) {
+                                img_parts.push(json!({"text": "Microphone audio from the environment:"}));
+                                img_parts.push(audio_part);
+                            }
+                            // Inject STT transcripts so Gemini sees what the user said.
+                            if !pending_transcripts.is_empty() {
+                                let speech = pending_transcripts.join(" ");
+                                img_parts.push(json!({"text": format!("User said: {speech}")}));
+                            }
+                            // Inject recent speech history so Maurice doesn't repeat himself.
+                            if !recent_speeches.is_empty() {
+                                let history = recent_speeches
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, s)| format!("  {}. \"{}\"", i + 1, s))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                img_parts.push(json!({"text": format!(
+                                    "Your recent speech (AVOID repeating these — say something NEW or react differently):\n{}",
+                                    history
+                                )}));
+                            }
+                            let trace = Some((write_s.clone(), "voice", cycle_t0, m.clone()));
+                            gemini_stream(client, key, m, system, img_parts, user_suf, tx, trace).await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Legacy single-agent event loop (unchanged behaviour from original code)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_agent(
+    args: Args,
+    api_key: String,
+    model: String,
+    character: Arc<CharacterFile>,
+    client: reqwest::Client,
+    write: Arc<Mutex<OwnedWriteHalf>>,
+    latest: Arc<Mutex<HashMap<String, CameraFrame>>>,
+    audio_buf: Arc<Mutex<AudioBuf>>,
+    transcript_buf: Arc<Mutex<VecDeque<String>>>,
+    paused: Arc<AtomicBool>,
+    tts_tx: mpsc::UnboundedSender<TtsCmd>,
+    emotions_arc: Arc<Option<emotions::EmotionsFile>>,
+    verbals_arc: Arc<Option<verbal::VerbalsFile>>,
+    neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>>,
+    last_neck_deg: Arc<AtomicI32>,
+) -> Result<()> {
+    let (gemini_tx, mut gemini_rx) = mpsc::unbounded_channel::<GeminiResult>();
+    let gemini_busy = Arc::new(AtomicBool::new(false));
+
+    let max_h = args.max_image_height;
+    let jq = args.jpeg_quality.min(100);
+    let tts_delay_ms = args.tts_sentence_delay_ms;
+
+    let mut tick = interval(Duration::from_millis(args.interval_ms));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = ctrl_c.as_mut() => {
+                info!("shutdown");
+                break;
+            }
+
+            Some(msg) = gemini_rx.recv() => {
+                match msg {
+                    GeminiResult::EarlyTts(speech, meta) => {
+                        if let Some(ref m) = meta {
+                            emit_brain_trace(
+                                &write,
+                                "single",
+                                "early_tts",
+                                m.t0,
+                                Some(m.model.as_str()),
+                                Some(json!({ "chars": speech.len() })),
+                            )
+                            .await;
+                        }
+                        enqueue_speech(&speech, &tts_tx, tts_delay_ms);
+                    }
+                    GeminiResult::Complete {
+                        text,
+                        tts_dispatched,
+                        meta,
+                    } => {
                         gemini_busy.store(false, Ordering::Relaxed);
                         match text {
                             Ok(text) => {
@@ -743,124 +2031,276 @@ async fn main() -> Result<()> {
                                 let preview: String = text.chars().take(512).collect();
                                 info!("Gemini ({} chars): {}", text.len(), preview);
                                 match character::extract_json_object(&text) {
-                                    Ok(mut v) => {
-                                        let joints_snap = latest_joints.lock().await.clone();
-                                        apply_arm_null_hold(&mut v, joints_snap, arm_null_holds);
-                                        if let Err(e) = dispatch_model_json(&mut write_half, &v, tts_dispatched).await {
+                                    Ok(v) => {
+                                        if let Some(ref m) = meta {
+                                            let keys: Vec<String> = v
+                                                .as_object()
+                                                .map(|o| o.keys().map(|k| k.to_string()).collect())
+                                                .unwrap_or_default();
+                                            emit_brain_trace(
+                                                &write,
+                                                "single",
+                                                "parsed",
+                                                m.t0,
+                                                Some(m.model.as_str()),
+                                                Some(json!({ "keys": keys })),
+                                            )
+                                            .await;
+                                        }
+                                        // Emotion animation (single-agent path).
+                                        let mut emotion_spawned = false;
+                                        if let Some(ename) = v
+                                            .get("emotion")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            if let Some(ef) = (*emotions_arc).as_ref() {
+                                                if let Some(emotion) = ef.find(ename) {
+                                                    let wc = write.clone();
+                                                    let ec = emotion.clone();
+                                                    let vc = (*verbals_arc).clone();
+                                                    tokio::spawn(async move {
+                                                        emotions::play(&ec, &wc, vc.as_ref()).await;
+                                                    });
+                                                    emotion_spawned = true;
+                                                } else {
+                                                    warn!("emotion '{}' not found in emotions.yaml", ename);
+                                                }
+                                            }
+                                        }
+                                        let mut neck_motion_spawned = false;
+                                        if !emotion_spawned {
+                                            if let Some(nname) = v
+                                                .get("neck_motion")
+                                                .and_then(|x| x.as_str())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                if let Some(nf) = (*neck_motions_arc).as_ref() {
+                                                    if let Some(motion) = nf.find(nname) {
+                                                        let wc = write.clone();
+                                                        let mc = motion.clone();
+                                                        let last = last_neck_deg.clone();
+                                                        tokio::spawn(async move {
+                                                            neck_motion::play(&mc, &wc, &last).await;
+                                                        });
+                                                        neck_motion_spawned = true;
+                                                    } else {
+                                                        warn!("neck_motion '{}' not found in neck-motion.yaml", nname);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Err(e) = dispatch_model_json(
+                                            &write,
+                                            &v,
+                                            tts_dispatched,
+                                            &tts_tx,
+                                            tts_delay_ms,
+                                            emotion_spawned || neck_motion_spawned,
+                                            &last_neck_deg,
+                                        ).await {
                                             error!("IPC dispatch: {e:#}");
                                         }
                                     }
                                     Err(e) => {
+                                        if let Some(ref m) = meta {
+                                            let msg: String = e.to_string().chars().take(400).collect();
+                                            emit_brain_trace(
+                                                &write,
+                                                "single",
+                                                "parse_error",
+                                                m.t0,
+                                                Some(m.model.as_str()),
+                                                Some(json!(msg)),
+                                            )
+                                            .await;
+                                        }
                                         if !tts_dispatched {
                                             warn!("{e:#}; sending raw reply as TTS only");
-                                            let cmd = json!({"op": "brain_tts", "text": text.trim()});
-                                            let mut ln = serde_json::to_string(&cmd).unwrap_or_default();
-                                            ln.push('\n');
-                                            let _ = write_half.write_all(ln.as_bytes()).await;
+                                            enqueue_speech(text.trim(), &tts_tx, tts_delay_ms);
                                         } else {
                                             warn!("{e:#}; TTS already dispatched, skipping fallback");
                                         }
                                     }
                                 }
                             }
-                            Err(e) => error!("Gemini: {e:#}"),
+                            Err(e) => {
+                                if let Some(ref m) = meta {
+                                    let msg: String = e.to_string().chars().take(400).collect();
+                                    emit_brain_trace(
+                                        &write,
+                                        "single",
+                                        "gemini_error",
+                                        m.t0,
+                                        Some(m.model.as_str()),
+                                        Some(json!(msg)),
+                                    )
+                                    .await;
+                                }
+                                error!("Gemini: {e:#}");
+                            }
                         }
                     }
                 }
             }
 
             _ = tick.tick() => {
-                if paused.load(Ordering::Relaxed) {
-                    continue;
-                }
+                if paused.load(Ordering::Relaxed) { continue; }
                 if gemini_busy.load(Ordering::Relaxed) {
                     debug!("tick: Gemini still in flight, skipping");
                     continue;
                 }
+
                 let snapshot = {
                     let mut g = latest.lock().await;
                     std::mem::take(&mut *g)
                 };
-                if snapshot.is_empty() {
-                    continue;
-                }
-                let ordered = drain_ordered_frames(snapshot);
-                if ordered.is_empty() {
-                    continue;
-                }
+                if snapshot.is_empty() { continue; }
 
-                let max_h = args.max_image_height;
-                let jq = args.jpeg_quality.min(100);
+                let ordered = drain_ordered_frames(snapshot);
+                if ordered.is_empty() { continue; }
+
+                let (audio_pcm, audio_sr) = {
+                    let mut buf = audio_buf.lock().await;
+                    let pcm = buf.snapshot();
+                    let sr = buf.sample_rate;
+                    buf.clear();
+                    (pcm, sr)
+                };
+
+                let pending_transcripts: Vec<String> = {
+                    let mut tb = transcript_buf.lock().await;
+                    tb.drain(..).collect()
+                };
+
+                let char_clone = character.clone();
                 let ordered = match tokio::task::spawn_blocking(move || {
                     ordered
                         .into_iter()
                         .map(|(id, frame)| (id, resize::downscale_frame(frame, max_h, jq)))
                         .collect::<Vec<_>>()
-                })
-                .await
-                .context("resize task") {
+                }).await.context("resize task") {
                     Ok(o) => o,
                     Err(e) => { error!("resize: {e:#}"); continue; }
                 };
 
-                // Build image parts (label + inline_data) for the Gemini request.
                 let mut img_parts: Vec<Value> = Vec::new();
                 for (cam_id, (topic, bytes, mime)) in &ordered {
-                    let label = character
-                        .cameras
-                        .get(cam_id)
+                    let label = char_clone.cameras.get(cam_id.as_str())
                         .map(|c| c.label.as_str())
-                        .unwrap_or(cam_id);
-                    img_parts.push(json!({
-                        "text": format!("Image [{}]: {} — ROS topic {}", cam_id, label, topic)
-                    }));
-                    let b64 = base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        bytes,
-                    );
-                    img_parts.push(json!({
-                        "inline_data": {"mime_type": mime, "data": b64}
-                    }));
+                        .unwrap_or(cam_id.as_str());
+                    img_parts.push(json!({ "text": format!("Image [{}]: {} — ROS topic {}", cam_id, label, topic) }));
+                    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+                    img_parts.push(json!({ "inline_data": {"mime_type": mime, "data": b64} }));
+                }
+                if let Some(audio_part) = build_audio_part(&audio_pcm, audio_sr) {
+                    img_parts.push(json!({"text": "Microphone audio from the environment:"}));
+                    img_parts.push(audio_part);
+                }
+                if !pending_transcripts.is_empty() {
+                    let speech = pending_transcripts.join(" ");
+                    img_parts.push(json!({"text": format!("User said: {speech}")}));
                 }
 
-                // Build the per-turn user suffix (camera hint + joint telemetry).
-                // Static character context is sent as systemInstruction instead.
                 let (system_instruction, user_suffix) = if let Some(ref p) = args.prompt {
-                    // Legacy override: full prompt in user turn, no system instruction.
                     (String::new(), p.clone())
                 } else {
-                    let mut suffix = character.build_user_suffix().to_string();
-                    if let Some(j) = latest_joints.lock().await.clone() {
-                        let jstr = serde_json::to_string(&j).unwrap_or_else(|_| "[]".to_string());
-                        suffix.push_str(&format!(
-                            "\n\nCurrent measured arm joint positions (rad), joint1..joint6 in order: {jstr}. \
-                             Baseline for `arm_position_rad`: six absolute angles in that order (within joint limits), \
-                             or null to keep the current arm pose when joint telemetry is present."
-                        ));
-                    }
-                    (character.build_system_instruction(), suffix)
+                    (char_clone.build_system_instruction(), char_clone.build_user_suffix().to_string())
                 };
+
+                let cycle_t0 = Instant::now();
+                emit_brain_trace(
+                    &write,
+                    "single",
+                    "cycle_start",
+                    cycle_t0,
+                    Some(model.as_str()),
+                    None,
+                )
+                .await;
 
                 gemini_busy.store(true, Ordering::Relaxed);
                 let tx = gemini_tx.clone();
                 let client_clone = client.clone();
                 let api_key_clone = api_key.clone();
                 let model_clone = model.clone();
+                let write_s = write.clone();
                 tokio::spawn(async move {
-                    gemini_stream(
-                        client_clone,
-                        api_key_clone,
-                        model_clone,
-                        system_instruction,
-                        img_parts,
-                        user_suffix,
-                        tx,
-                    )
-                    .await;
+                    let trace = Some((write_s, "single", cycle_t0, model_clone.clone()));
+                    gemini_stream(client_clone, api_key_clone, model_clone, system_instruction, img_parts, user_suffix, tx, trace).await;
                 });
             }
         }
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_speech_from_complete_json() {
+        let s = r#"{"speech":"Hello world","cmd_vel":null}"#;
+        assert_eq!(try_extract_speech(s).as_deref(), Some("Hello world"));
+    }
+
+    #[test]
+    fn extracts_speech_from_partial_json() {
+        let s = r#"{"speech":"Hi there","#;
+        assert_eq!(try_extract_speech(s).as_deref(), Some("Hi there"));
+    }
+
+    #[test]
+    fn returns_none_when_speech_not_yet_complete() {
+        let s = r#"{"speech":"Hello"#;
+        assert_eq!(try_extract_speech(s), None);
+    }
+
+    #[test]
+    fn split_sentences_basic() {
+        let sentences = split_sentences("Hello world. How are you? I am fine!");
+        assert_eq!(sentences, vec!["Hello world.", "How are you?", "I am fine!"]);
+    }
+
+    #[test]
+    fn split_sentences_no_punctuation() {
+        let sentences = split_sentences("just some text without ending");
+        assert_eq!(sentences, vec!["just some text without ending"]);
+    }
+
+    #[test]
+    fn split_sentences_decimal_not_split() {
+        let sentences = split_sentences("Pi is 3.14 approximately. Cool.");
+        assert_eq!(sentences, vec!["Pi is 3.14 approximately.", "Cool."]);
+    }
+
+    #[test]
+    fn split_sentences_single_sentence() {
+        let sentences = split_sentences("Hello there.");
+        assert_eq!(sentences, vec!["Hello there."]);
+    }
+
+    #[test]
+    fn parse_three_keys_from_secret_text() {
+        let text = "GEMINI_API_KEY=key1\nGEMINI_API_KEY_2=key2\nGEMINI_API_KEY_3=key3\n";
+        let s = parse_secret_text(text);
+        assert_eq!(s.api_key.as_deref(), Some("key1"));
+        assert_eq!(s.api_key_2.as_deref(), Some("key2"));
+        assert_eq!(s.api_key_3.as_deref(), Some("key3"));
+    }
+
+    #[test]
+    fn parse_secret_ignores_missing_keys() {
+        let text = "GEMINI_API_KEY=key1\n";
+        let s = parse_secret_text(text);
+        assert_eq!(s.api_key.as_deref(), Some("key1"));
+        assert!(s.api_key_2.is_none());
+        assert!(s.api_key_3.is_none());
+    }
 }

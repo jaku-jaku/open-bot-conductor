@@ -1,10 +1,13 @@
-# Project tasks. Submodules: `just --list` (see `teleop::…`, `robot-gateway::…`, `brain-rot::…`, `conductor-ui::…`).
+# Project tasks. Submodules: `just --list` (see `teleop::…`, `robot-gateway::…`, `robot-planner::…`, `brain-rot::…`, `conductor-ui::…`).
 
 # Leader arm UDP sender — `teleop::launch`, `teleop::launch-device`, `teleop::list-usb`
 mod teleop "teleop/justfile"
 
 # Rosbridge client → local TCP IPC for conductor / Tauri
 mod robot-gateway "robot-gateway/justfile"
+
+# FK/IK TCP (standalone or embedded in gateway). `just conductor-ui::dev` builds this first.
+mod robot-planner "robot-planner/justfile"
 
 # IPC camera → Gemini → `/brain/tts` via gateway (`brain-rot::run`, `brain-rot::init-secrets`)
 mod brain-rot "brain-rot/justfile"
@@ -15,9 +18,17 @@ mod conductor-ui "conductor-ui/justfile"
 default:
 	@just --list
 
-# Tauri UI (same as `just conductor-ui::dev`). Use this if you prefer not typing `::`.
+# Full local stack: one debug build of all workspace bins Conductor can spawn, then Tauri dev.
+# (Nested `just …::build` mixed release + debug; Conductor expects `target/debug/robot-planner`.)
+# Lighter UI-only: `just conductor-ui::dev` or `just conductor-ui-dev`.
+run:
+	just robot-gateway::stop
+	cd {{justfile_directory()}} && cargo build -p robot-gateway -p robot-planner -p brain-rot -p teleop
+	just conductor-ui::dev
+
+# Tauri only (pre-builds `robot-planner` debug — see `conductor-ui/justfile`).
 conductor-ui-dev:
-	cd {{justfile_directory()}}/conductor-ui && env -u CI npm run tauri dev
+	just conductor-ui::dev
 
 # Install Rust via rustup (stable toolchain). Skips if rustc is already on PATH.
 install-rust:

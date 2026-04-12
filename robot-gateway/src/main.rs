@@ -2,23 +2,27 @@ mod config;
 mod fragment;
 mod rosbridge;
 
+use robot_planner::kinematics;
+use robot_planner::planner;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use clap::Parser;
 use config::GatewayConfig;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::connect_async;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Parser, Debug)]
 #[command(name = "robot-gateway")]
@@ -39,6 +43,34 @@ struct Args {
     /// TCP bind for skills request/reply IPC (overrides YAML / `ROBOT_GATEWAY_IPC_SKILLS`)
     #[arg(long, env = "ROBOT_GATEWAY_IPC_SKILLS")]
     ipc_skills: Option<String>,
+
+    /// TCP bind for planner IPC (FK/IK req-rep + nav pub/sub, overrides YAML / `ROBOT_PLANNER_IPC`)
+    #[arg(long, env = "ROBOT_PLANNER_IPC")]
+    ipc_planner: Option<String>,
+
+    /// Do not bind the planner TCP port (use standalone `robot-planner` on the same `ROBOT_PLANNER_IPC` address).
+    /// See also `ipc.disable_planner` in YAML and env `ROBOT_GATEWAY_NO_PLANNER`.
+    #[arg(long)]
+    no_planner: bool,
+
+    /// UDP bind for binary mic PCM from Jetson (`AUD1` + u32 sample_rate LE + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`
+    #[arg(long, env = "ROBOT_GATEWAY_AUDIO_UDP")]
+    ipc_audio_udp: Option<String>,
+}
+
+/// Selects which end-effector body axis must point toward world +Z.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UpAxisCmd { X, Y, Z }
+
+impl From<UpAxisCmd> for kinematics::UpAxis {
+    fn from(v: UpAxisCmd) -> Self {
+        match v {
+            UpAxisCmd::X => kinematics::UpAxis::X,
+            UpAxisCmd::Y => kinematics::UpAxis::Y,
+            UpAxisCmd::Z => kinematics::UpAxis::Z,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +83,38 @@ enum IpcCommand {
     ArmJointState {
         position: Vec<f64>,
     },
+    /// Cartesian end-effector target (metres, relative to base_link).
+    /// Gateway solves IK in-process, then calls /mars/arm/goto_js_v2.
+    ///
+    /// `up_axis`: optional — keeps that body-frame axis pointing toward world +Z.
+    ///   - omit / `null`  → position-only IK (3 DOF, most permissive)
+    ///   - `"z"` → gripper Z-axis up (like holding a glass)
+    ///   - `"y"` → gripper Y-axis up
+    ///   - `"x"` → gripper X-axis (approach) up
+    ArmCartesian {
+        x: f64,
+        y: f64,
+        z: f64,
+        #[serde(default)]
+        up_axis: Option<UpAxisCmd>,
+    },
+    /// World-frame Cartesian target for whole-body IK (arm + mobile base).
+    ///
+    /// Provide the EE target in the world (map) frame and the current base pose
+    /// so the gateway can solve for arm joints **and** a base displacement.
+    /// The base displacement is converted to a cmd_vel and sent immediately.
+    ArmCartesianWorld {
+        /// EE target position in world frame (metres).
+        x: f64,
+        y: f64,
+        z: f64,
+        /// Current robot base pose in world frame.
+        base_x: f64,
+        base_y: f64,
+        base_theta: f64,
+        #[serde(default)]
+        up_axis: Option<UpAxisCmd>,
+    },
     /// Publish `std_msgs/String` to the configured brain TTS topic (default `/brain/tts`).
     BrainTts {
         text: String,
@@ -58,6 +122,47 @@ enum IpcCommand {
     /// When false, `arm_joint_state` from IPC is ignored (safety for autonomous / brain-rot).
     SelfActiveArm {
         enabled: bool,
+    },
+    /// Set head (neck) tilt. `angle_deg` in degrees: negative = look down, positive = look up.
+    /// Publishes `std_msgs/Int32` to the configured neck topic (default `/mars/head/set_position`).
+    /// Typical range: -25 (down) to +15 (up).
+    NeckJointState {
+        angle_deg: i32,
+    },
+    /// Plan and drive the wheel base to a 2-D target on the current lidar map.
+    ///
+    /// Requires that the gateway has received both a map (`/map`) and a robot
+    /// pose (`/amcl_pose`) via rosbridge.  The planner runs A* on the
+    /// occupancy grid, smooths the path, and executes it with a pure-pursuit
+    /// controller at 20 Hz.
+    ///
+    /// ```json
+    /// {"op":"drive_to_target","x":2.5,"y":1.0}
+    /// {"op":"drive_to_target","x":2.5,"y":1.0,"max_speed":0.3}
+    /// ```
+    DriveToTarget {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        max_speed: Option<f64>,
+    },
+    /// Immediately halt any active `drive_to_target` and publish a zero-velocity
+    /// cmd_vel.
+    CancelDrive,
+    /// After a kidnap (robot moved with mapping/localization invalid): stop the base,
+    /// cancel any `drive_to_target`, and call `topics.lidar_map_reset_service` (default
+    /// slam_toolbox `clear_changes`) via rosbridge.
+    LidarMapReset,
+    /// Passthrough from `brain-rot` for conductor-ui: rebroadcast as `channel: "brain_trace"`.
+    BrainTrace {
+        agent: String,
+        event: String,
+        #[serde(default)]
+        elapsed_ms: Option<f64>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        detail: Option<Value>,
     },
 }
 
@@ -88,6 +193,19 @@ enum SkillsRequest {
     ListServices { id: String },
     /// All node names.
     ListNodes { id: String },
+    /// E-STOP handled in-process by the gateway plus optional `/brain/estop` (Trigger).
+    ///
+    /// Actions before the reply is sent:
+    ///   1. Aborts any active `drive_to_target` path follower.
+    ///   2. Disables IPC arm commands (`self_active_arm = false`).
+    ///   3. Sends a zero-velocity `cmd_vel` to the robot via rosbridge.
+    ///
+    /// After that, a background task calls `/brain/estop` (innate-os `brain_client`) so
+    /// running skills cancel and the arm torque-off path runs; failures are logged only.
+    ///
+    /// Reply: `{ "id": "…", "ok": true }` unless the rosbridge channel is closed
+    /// (`"ok": false`, `"error": "robot channel closed"`).
+    EStop { id: String },
 }
 
 enum GatewayToRobot {
@@ -95,8 +213,62 @@ enum GatewayToRobot {
     BridgeJson(String),
 }
 
+/// Requests sent to the planner IPC port (9845).
+///
+/// Each request carries a client-chosen `id` so the reply can be correlated even
+/// when multiple requests are in flight.  FK/IK ops reply synchronously before any
+/// server-push line arrives.  Drive ops enqueue execution and reply immediately;
+/// actual progress arrives as `channel:"drive_status"` push events.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PlannerRequest {
+    /// Forward kinematics: 6 joint angles → EE position + orientation.
+    /// `{"op":"fk","id":"1","joints":[j1..j6]}`
+    Fk { id: String, joints: Vec<f64> },
+    /// Arm-frame position IK with optional axis-up constraint.
+    /// `{"op":"ik","id":"2","x":0.30,"y":0.0,"z":0.25}`
+    /// `{"op":"ik","id":"3","x":0.30,"y":0.0,"z":0.25,"up_axis":"z","seed":[0,0,0,0,0,0]}`
+    Ik {
+        id: String,
+        x: f64, y: f64, z: f64,
+        #[serde(default)]
+        up_axis: Option<UpAxisCmd>,
+        #[serde(default)]
+        seed: Option<Vec<f64>>,
+    },
+    /// Whole-body IK — arm + mobile base, world frame.
+    /// `{"op":"ik_whole_body","id":"4","x":1.0,"y":0.5,"z":0.3,"base_x":0.0,"base_y":0.0,"base_theta":0.0}`
+    IkWholeBody {
+        id: String,
+        x: f64, y: f64, z: f64,
+        base_x: f64, base_y: f64, base_theta: f64,
+        #[serde(default)]
+        up_axis: Option<UpAxisCmd>,
+    },
+    /// Plan and execute a drive to a 2-D map goal (requires `/map` + `/amcl_pose`).
+    /// `{"op":"drive_to","id":"5","goal_x":2.5,"goal_y":1.0}`
+    /// `{"op":"drive_to","id":"5","goal_x":2.5,"goal_y":1.0,"max_speed":0.3}`
+    DriveTo {
+        id: String,
+        goal_x: f64,
+        goal_y: f64,
+        #[serde(default)]
+        max_speed: Option<f64>,
+    },
+    /// Abort any active drive and publish zero cmd_vel immediately.
+    /// `{"op":"cancel_drive","id":"6"}`
+    CancelDrive { id: String },
+    /// Query current drive state without side effects.
+    /// `{"op":"get_status","id":"7"}`
+    GetStatus { id: String },
+}
+
 type PendingReplies = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>;
 type SkillsSnapshot = Arc<Mutex<Option<Value>>>;
+type MapCache = Arc<Mutex<Option<Value>>>;
+type PoseCache = Arc<Mutex<Option<planner::Pose2d>>>;
+/// AbortHandle for the currently active drive-to-target task (if any).
+type DriveHandle = Arc<Mutex<Option<tokio::task::AbortHandle>>>;
 
 fn channel_for_topic(cfg: &GatewayConfig, topic: &str) -> &'static str {
     if topic == cfg.topic_joints {
@@ -105,8 +277,16 @@ fn channel_for_topic(cfg: &GatewayConfig, topic: &str) -> &'static str {
         "map"
     } else if cfg.topic_images.iter().any(|t| t == topic) {
         "image"
+    } else if topic == cfg.topic_nav_mode {
+        "nav_mode"
+    } else if topic == cfg.topic_nav_available_maps {
+        "nav_maps"
+    } else if topic == cfg.topic_nav_current_map {
+        "nav_current_map"
     } else if topic == cfg.topic_available_skills {
         "skills"
+    } else if topic == cfg.topic_chat_in {
+        "transcript"
     } else if cfg
         .topic_amcl_pose
         .as_ref()
@@ -114,6 +294,13 @@ fn channel_for_topic(cfg: &GatewayConfig, topic: &str) -> &'static str {
         .unwrap_or(false)
     {
         "pose"
+    } else if cfg
+        .topic_odom
+        .as_ref()
+        .map(|t| t == topic)
+        .unwrap_or(false)
+    {
+        "odom"
     } else {
         "ros"
     }
@@ -164,11 +351,7 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
         rosbridge::MSG_OCCUPANCY_GRID
     ));
     for img_topic in &cfg.topic_images {
-        send!(rosbridge::subscribe(
-            next_id(),
-            img_topic,
-            rosbridge::MSG_COMPRESSED_IMAGE
-        ));
+        send!(rosbridge::subscribe_image(next_id(), img_topic));
     }
     if let Some(ref pose_topic) = cfg.topic_amcl_pose {
         send!(rosbridge::subscribe(
@@ -177,10 +360,37 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
             rosbridge::MSG_POSE_WITH_COV
         ));
     }
+    if let Some(ref odom_topic) = cfg.topic_odom {
+        send!(rosbridge::subscribe(
+            next_id(),
+            odom_topic,
+            rosbridge::MSG_ODOMETRY
+        ));
+    }
     send!(rosbridge::subscribe(
         next_id(),
         &cfg.topic_available_skills,
         rosbridge::MSG_AVAILABLE_SKILLS
+    ));
+    send!(rosbridge::subscribe(
+        next_id(),
+        &cfg.topic_chat_in,
+        rosbridge::MSG_STRING
+    ));
+    send!(rosbridge::subscribe(
+        next_id(),
+        &cfg.topic_nav_mode,
+        rosbridge::MSG_STRING
+    ));
+    send!(rosbridge::subscribe(
+        next_id(),
+        &cfg.topic_nav_available_maps,
+        rosbridge::MSG_STRING
+    ));
+    send!(rosbridge::subscribe(
+        next_id(),
+        &cfg.topic_nav_current_map,
+        rosbridge::MSG_STRING
     ));
 
     send!(rosbridge::advertise(
@@ -198,6 +408,11 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
         &cfg.topic_brain_tts,
         rosbridge::MSG_STRING
     ));
+    send!(rosbridge::advertise(
+        "adv_neck",
+        &cfg.topic_neck_commands,
+        rosbridge::MSG_INT32
+    ));
 
     Ok(())
 }
@@ -214,9 +429,12 @@ fn handle_ws_text(
     cfg: &GatewayConfig,
     t: &str,
     broadcast_tx: &broadcast::Sender<String>,
+    image_tx: &broadcast::Sender<String>,
     fragments: &mut HashMap<String, fragment::FragmentBuffer>,
     pending: &PendingReplies,
     skills_cache: &SkillsSnapshot,
+    map_cache: &MapCache,
+    pose_cache: &PoseCache,
 ) {
     let mut text = t.to_string();
     loop {
@@ -264,8 +482,33 @@ fn handle_ws_text(
                         *g = Some(msg.clone());
                     }
                 }
+                // Cache the latest map for the planner
+                if topic == cfg.topic_map {
+                    if let Ok(mut g) = map_cache.lock() {
+                        *g = Some(msg.clone());
+                    }
+                }
+                // Cache the latest robot pose for the planner
+                if cfg
+                    .topic_amcl_pose
+                    .as_deref()
+                    .map(|t| t == topic)
+                    .unwrap_or(false)
+                {
+                    if let Some(pose) = planner::Pose2d::from_amcl(&msg) {
+                        if let Ok(mut g) = pose_cache.lock() {
+                            *g = Some(pose);
+                        }
+                    }
+                }
                 let line = wrap_telemetry(cfg, topic.to_string(), msg);
-                let _ = broadcast_tx.send(line);
+                // Route image topics to the tiny-capacity image channel so stale
+                // frames are dropped immediately when any client falls behind.
+                if cfg.topic_images.iter().any(|t| t == topic) {
+                    let _ = image_tx.send(line);
+                } else {
+                    let _ = broadcast_tx.send(line);
+                }
                 return;
             }
             _ => return,
@@ -306,6 +549,21 @@ async fn write_brain_tts(write: &mut WsWrite, cfg: &GatewayConfig, text: String)
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+async fn write_neck_position(write: &mut WsWrite, cfg: &GatewayConfig, angle_deg: i32) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+    let msg = json!({ "data": angle_deg });
+    let p = rosbridge::publish(
+        format!("p{}", uuid::Uuid::new_v4()),
+        &cfg.topic_neck_commands,
+        msg,
+    );
+    let s = serde_json::to_string(&p)?;
+    write
+        .send(Message::Text(s.into()))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 async fn write_arm_joints(write: &mut WsWrite, cfg: &GatewayConfig, position: Vec<f64>) -> Result<()> {
     use tokio_tungstenite::tungstenite::Message;
     // `std_msgs/msg/Float64MultiArray` — same as maurice `arm` on `/mars/arm/commands`.
@@ -331,13 +589,94 @@ async fn write_arm_joints(write: &mut WsWrite, cfg: &GatewayConfig, position: Ve
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Pure-pursuit trajectory execution task.
+///
+/// Runs at 20 Hz, reading `pose_cache` and publishing `cmd_vel` via `ws_tx`.
+/// The task exits when the goal is reached, the robot times out waiting for a
+/// pose, or it is aborted via the `AbortHandle` returned by `tokio::spawn`.
+///
+/// Progress events are pushed to `planner_tx` as `channel:"drive_status"` lines.
+async fn drive_task(
+    waypoints: Vec<planner::Waypoint>,
+    pose_cache: PoseCache,
+    ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
+    planner_tx: broadcast::Sender<String>,
+) {
+    let controller = planner::PurePursuit::default();
+    let path: Vec<(f64, f64)> = waypoints.iter().map(|w| (w.x, w.y)).collect();
+    let speeds: Vec<f64> = waypoints.iter().map(|w| w.speed).collect();
+    let total = path.len().max(1);
+    let mut progress = 0usize;
+    let mut no_pose_ticks = 0u32;
+    // 50 ms ticks × 100 = 5 s timeout if pose never arrives
+    const NO_POSE_LIMIT: u32 = 100;
+
+    let push = |msg: serde_json::Value| {
+        let line = msg.to_string() + "\n";
+        let _ = planner_tx.send(line);
+    };
+    push(serde_json::json!({"channel": "drive_status", "state": "running", "progress": 0.0}));
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let final_state;
+    loop {
+        ticker.tick().await;
+
+        let pose = pose_cache.lock().unwrap().clone();
+        match pose {
+            None => {
+                no_pose_ticks += 1;
+                if no_pose_ticks >= NO_POSE_LIMIT {
+                    warn!("drive_task: no robot pose received for 5 s — aborting");
+                    final_state = "error";
+                    break;
+                }
+                continue;
+            }
+            Some(p) => {
+                no_pose_ticks = 0;
+                let (v, w, done) = controller.control(&p, &path, &speeds, &mut progress);
+                let cmd = format!(
+                    r#"{{"op":"cmd_vel","linear_x":{v},"angular_z":{w}}}"#
+                );
+                if ws_tx.send(GatewayToRobot::IpcLine(cmd)).is_err() {
+                    final_state = "error";
+                    break;
+                }
+                // Push progress every 10 ticks (~0.5 s)
+                if progress % 10 == 0 {
+                    let pct = progress as f64 / total as f64;
+                    push(serde_json::json!({"channel": "drive_status", "state": "running", "progress": pct}));
+                }
+                if done {
+                    info!("drive_task: goal reached");
+                    final_state = "done";
+                    break;
+                }
+            }
+        }
+    }
+
+    // Always send a stop command on exit
+    let _ = ws_tx.send(GatewayToRobot::IpcLine(
+        r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
+    ));
+    push(serde_json::json!({"channel": "drive_status", "state": final_state, "progress": if final_state == "done" { 1.0_f64 } else { progress as f64 / total as f64 }}));
+}
+
 async fn robot_connection_loop(
     cfg: GatewayConfig,
     ws_rx: &mut mpsc::UnboundedReceiver<GatewayToRobot>,
+    ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     broadcast_tx: broadcast::Sender<String>,
+    image_tx: broadcast::Sender<String>,
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
     self_active_arm: Arc<AtomicBool>,
+    map_cache: MapCache,
+    pose_cache: PoseCache,
+    drive_handle: DriveHandle,
+    planner_tx: broadcast::Sender<String>,
 ) -> Result<()> {
     let url = cfg.robot_ws_url.clone();
     let (ws, _) = connect_async(&url)
@@ -357,18 +696,23 @@ async fn robot_connection_loop(
     let cfg_arc = std::sync::Arc::new(cfg.clone());
     let pending2 = pending.clone();
     let skills_cache2 = skills_cache.clone();
+    let map_cache2 = map_cache.clone();
+    let pose_cache2 = pose_cache.clone();
     let mut ros_fragments: HashMap<String, fragment::FragmentBuffer> = HashMap::new();
+
+    // In-process IK solver — no external Python node required.
+    kinematics::log_rest_pose();
 
     loop {
         tokio::select! {
             m = read.next() => {
                 match m {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                        handle_ws_text(&cfg_arc, &t, &broadcast_tx, &mut ros_fragments, &pending2, &skills_cache2);
+                        handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
                         if let Ok(s) = String::from_utf8(b.to_vec()) {
-                            handle_ws_text(&cfg_arc, &s, &broadcast_tx, &mut ros_fragments, &pending2, &skills_cache2);
+                            handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
@@ -401,6 +745,130 @@ async fn robot_connection_loop(
                                     }
                                     Err(e) => error!("write cmd_vel: {e}"),
                                 }
+                            }
+                            Ok(IpcCommand::ArmCartesian { x, y, z, up_axis }) => {
+                                if !self_active_arm.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let up = up_axis.map(kinematics::UpAxis::from);
+                                let joints = match kinematics::ik_pos([x, y, z], up, None) {
+                                    Ok(j) => j,
+                                    Err(e) => {
+                                        warn!("arm_cartesian IK: {e}");
+                                        continue;
+                                    }
+                                };
+                                info!(
+                                    "arm_cartesian: IK solved ({up_axis:?}) \
+                                     [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}, {:.3}]",
+                                    joints[0], joints[1], joints[2],
+                                    joints[3], joints[4], joints[5]
+                                );
+                                // Spawn task: call goto_js_v2 for smooth SCHEDULED trajectory.
+                                let pending_clone = pending.clone();
+                                let ws_tx_clone = ws_tx.clone();
+                                tokio::spawn(async move {
+                                    const N: usize = 6;
+                                    let reply = skills_ipc_rosbridge_call(
+                                        "arm_cartesian_goto".to_string(),
+                                        &pending_clone,
+                                        &ws_tx_clone,
+                                        |rid| rosbridge::call_service(
+                                            rid,
+                                            "/mars/arm/goto_js_v2",
+                                            Some("maurice_msgs/srv/GotoJS"),
+                                            Some(json!({
+                                                "data": {
+                                                    "layout": {
+                                                        "dim": [{"label": "", "size": N, "stride": N}],
+                                                        "data_offset": 0
+                                                    },
+                                                    "data": joints
+                                                },
+                                                "time": 3.0
+                                            })),
+                                        ),
+                                        10,
+                                    )
+                                    .await;
+                                    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        info!("arm_cartesian: goto_js_v2 succeeded");
+                                    } else {
+                                        warn!(
+                                            "arm_cartesian: goto_js_v2 failed: {}",
+                                            reply.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+                                        );
+                                    }
+                                });
+                            }
+                            Ok(IpcCommand::ArmCartesianWorld {
+                                x, y, z, base_x, base_y, base_theta, up_axis,
+                            }) => {
+                                if !self_active_arm.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let up = up_axis.map(kinematics::UpAxis::from);
+                                let base_pose = [base_x, base_y, base_theta];
+                                let wb = match kinematics::ik_whole_body(
+                                    [x, y, z], base_pose, up, None,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        warn!("arm_cartesian_world WB IK: {e}");
+                                        continue;
+                                    }
+                                };
+                                let joints = wb.arm_joints;
+                                let (lx, az) = kinematics::base_delta_to_cmd_vel(
+                                    wb.base_delta, base_theta, 1.0,
+                                );
+                                info!(
+                                    "arm_cartesian_world: WB IK solved ({up:?}) \
+                                     joints=[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}] \
+                                     base_delta=[{:.3},{:.3},{:.3}] cmd_vel=({lx:.3},{az:.3})",
+                                    joints[0], joints[1], joints[2],
+                                    joints[3], joints[4], joints[5],
+                                    wb.base_delta[0], wb.base_delta[1], wb.base_delta[2],
+                                );
+                                // Send base motion first, then arm
+                                if lx.abs() > 1e-3 || az.abs() > 1e-3 {
+                                    if let Err(e) = write_cmd_vel(&mut write, &cfg, lx, az).await {
+                                        warn!("arm_cartesian_world cmd_vel: {e}");
+                                    }
+                                }
+                                let pending_clone = pending.clone();
+                                let ws_tx_clone = ws_tx.clone();
+                                tokio::spawn(async move {
+                                    const N: usize = 6;
+                                    let reply = skills_ipc_rosbridge_call(
+                                        "arm_cartesian_world_goto".to_string(),
+                                        &pending_clone,
+                                        &ws_tx_clone,
+                                        |rid| rosbridge::call_service(
+                                            rid,
+                                            "/mars/arm/goto_js_v2",
+                                            Some("maurice_msgs/srv/GotoJS"),
+                                            Some(json!({
+                                                "data": {
+                                                    "layout": {
+                                                        "dim": [{"label": "", "size": N, "stride": N}],
+                                                        "data_offset": 0
+                                                    },
+                                                    "data": joints
+                                                },
+                                                "time": 3.0
+                                            })),
+                                        ),
+                                        10,
+                                    )
+                                    .await;
+                                    if !reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        warn!(
+                                            "arm_cartesian_world: goto_js_v2 failed: {}",
+                                            reply.get("error").and_then(|v| v.as_str()).unwrap_or("?")
+                                        );
+                                    }
+                                });
                             }
                             Ok(IpcCommand::ArmJointState { position }) => {
                                 if !self_active_arm.load(Ordering::Relaxed) {
@@ -437,6 +905,204 @@ async fn robot_connection_loop(
                                     error!("write brain_tts: {e}");
                                 }
                             }
+                            Ok(IpcCommand::NeckJointState { angle_deg }) => {
+                                match write_neck_position(&mut write, &cfg, angle_deg).await {
+                                    Ok(()) => {
+                                        info!(
+                                            "IPC neck_joint_state -> {} angle_deg={angle_deg}",
+                                            cfg.topic_neck_commands
+                                        );
+                                    }
+                                    Err(e) => error!("write neck: {e}"),
+                                }
+                            }
+                            Ok(IpcCommand::DriveToTarget { x, y, max_speed }) => {
+                                // Cancel any in-flight drive task first
+                                if let Some(h) = drive_handle.lock().unwrap().take() {
+                                    h.abort();
+                                }
+
+                                let map_val = map_cache.lock().unwrap().clone();
+                                let pose_val = pose_cache.lock().unwrap().clone();
+
+                                match (map_val, pose_val) {
+                                    (None, _) => {
+                                        warn!("drive_to_target: no map available — is /map publishing?");
+                                    }
+                                    (_, None) => {
+                                        warn!("drive_to_target: no pose available — is amcl_pose configured?");
+                                    }
+                                    (Some(map_val), Some(pose)) => {
+                                        // Robot radius 0.25 m — inflates walls in the planner
+                                        match planner::OccGrid::from_ros(&map_val, 0.25) {
+                                            None => warn!("drive_to_target: failed to parse OccupancyGrid"),
+                                            Some(grid) => {
+                                                let speed = max_speed.unwrap_or(0.18).clamp(0.05, 1.0);
+                                                match planner::plan(&grid, &pose, x, y, speed, 0.25) {
+                                                    Err(e) => warn!("drive_to_target: planning failed: {e}"),
+                                    Ok(waypoints) => {
+                                        info!(
+                                            "drive_to_target: {} waypoints to ({x:.2},{y:.2}) \
+                                             max_speed={speed:.2} m/s",
+                                            waypoints.len()
+                                        );
+                                        // Push planned path to all telemetry clients so
+                                        // the UI can draw it on the map immediately.
+                                        let path_pts: Vec<serde_json::Value> = waypoints
+                                            .iter()
+                                            .map(|w| json!({"x": w.x, "y": w.y, "speed": w.speed}))
+                                            .collect();
+                                        let nav_line = json!({
+                                            "channel": "nav_path",
+                                            "topic": "/nav/path",
+                                            "msg": {
+                                                "waypoints": path_pts,
+                                                "goal": {"x": x, "y": y},
+                                                "max_speed": speed,
+                                            }
+                                        })
+                                        .to_string()
+                                            + "\n";
+                                        let _ = broadcast_tx.send(nav_line.clone());
+                                        // Push to planner clients too
+                                        let _ = planner_tx.send(json!({
+                                            "channel": "nav_path",
+                                            "waypoints": path_pts,
+                                            "goal": {"x": x, "y": y},
+                                            "max_speed": speed,
+                                        }).to_string() + "\n");
+                                                        let jh = tokio::spawn(drive_task(
+                                                            waypoints,
+                                                            pose_cache.clone(),
+                                                            ws_tx.clone(),
+                                                            planner_tx.clone(),
+                                                        ));
+                                                        *drive_handle.lock().unwrap() = Some(jh.abort_handle());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(IpcCommand::CancelDrive) => {
+                                let handle_opt = drive_handle.lock().unwrap().take();
+                                if let Some(h) = handle_opt {
+                                    h.abort();
+                                    // Publish an immediate stop
+                                    if let Err(e) = write_cmd_vel(&mut write, &cfg, 0.0, 0.0).await {
+                                        error!("cancel_drive stop: {e}");
+                                    }
+                                    // Clear the path overlay on all UI clients
+                                    let clear_line = json!({
+                                        "channel": "nav_path",
+                                        "topic": "/nav/path",
+                                        "msg": { "waypoints": [], "goal": null }
+                                    })
+                                    .to_string()
+                                        + "\n";
+                                    let _ = broadcast_tx.send(clear_line);
+                                    // Clear on planner clients and send cancelled status
+                                    let _ = planner_tx.send(
+                                        json!({"channel": "nav_path", "waypoints": [], "goal": null})
+                                            .to_string() + "\n"
+                                    );
+                                    let _ = planner_tx.send(
+                                        json!({"channel": "drive_status", "state": "cancelled", "progress": 0.0})
+                                            .to_string() + "\n"
+                                    );
+                                    info!("drive_to_target: cancelled");
+                                }
+                            }
+                            Ok(IpcCommand::BrainTrace {
+                                agent,
+                                event,
+                                elapsed_ms,
+                                model,
+                                detail,
+                            }) => {
+                                let mut msg = json!({
+                                    "agent": agent,
+                                    "event": event,
+                                });
+                                if let Some(ms) = elapsed_ms {
+                                    msg["elapsed_ms"] = json!(ms);
+                                }
+                                if let Some(m) = model {
+                                    msg["model"] = json!(m);
+                                }
+                                if let Some(d) = detail {
+                                    msg["detail"] = d;
+                                }
+                                let line = json!({
+                                    "channel": "brain_trace",
+                                    "topic": "/brain/trace",
+                                    "msg": msg,
+                                })
+                                .to_string()
+                                    + "\n";
+                                let _ = broadcast_tx.send(line);
+                                debug!("IPC brain_trace -> UI: {agent} {event}");
+                            }
+                            Ok(IpcCommand::LidarMapReset) => {
+                                if let Err(e) = write_cmd_vel(&mut write, &cfg, 0.0, 0.0).await {
+                                    error!("lidar_map_reset: cmd_vel stop: {e}");
+                                }
+                                let handle_opt = drive_handle.lock().unwrap().take();
+                                if let Some(h) = handle_opt {
+                                    h.abort();
+                                    let clear_line = json!({
+                                        "channel": "nav_path",
+                                        "topic": "/nav/path",
+                                        "msg": { "waypoints": [], "goal": null }
+                                    })
+                                    .to_string()
+                                        + "\n";
+                                    let _ = broadcast_tx.send(clear_line);
+                                    let _ = planner_tx.send(
+                                        json!({"channel": "nav_path", "waypoints": [], "goal": null})
+                                            .to_string() + "\n"
+                                    );
+                                    let _ = planner_tx.send(
+                                        json!({"channel": "drive_status", "state": "cancelled", "progress": 0.0})
+                                            .to_string() + "\n"
+                                    );
+                                    info!("lidar_map_reset: cancelled active drive");
+                                }
+                                if let Some(ref svc) = cfg.lidar_map_reset_service {
+                                    let svc = svc.clone();
+                                    let typ = cfg.lidar_map_reset_service_type.clone();
+                                    let pending_clone = pending.clone();
+                                    let ws_tx_clone = ws_tx.clone();
+                                    tokio::spawn(async move {
+                                        let reply = skills_ipc_rosbridge_call(
+                                            "lidar_map_reset".to_string(),
+                                            &pending_clone,
+                                            &ws_tx_clone,
+                                            |rid| {
+                                                rosbridge::call_service(
+                                                    rid,
+                                                    &svc,
+                                                    Some(typ.as_str()),
+                                                    Some(json!({})),
+                                                )
+                                            },
+                                            60,
+                                        )
+                                        .await;
+                                        if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                            info!("lidar_map_reset: {svc} ok");
+                                        } else {
+                                            warn!(
+                                                "lidar_map_reset: {svc} failed: {}",
+                                                reply.get("error").and_then(|v| v.as_str()).unwrap_or("?")
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    info!("lidar_map_reset: no lidar_map_reset_service configured — base stopped only");
+                                }
+                            }
                             Err(e) => warn!("bad IPC command JSON: {e}"),
                         }
                     }
@@ -453,10 +1119,38 @@ async fn robot_connection_loop(
     }
 }
 
+/// Mic PCM → same NDJSON line as legacy TCP `audio_chunk` ingest (`channel`: `"audio"`).
+fn broadcast_audio_line(audio_tx: &broadcast::Sender<String>, sample_rate: u64, pcm: &[u8]) {
+    let data = base64::engine::general_purpose::STANDARD.encode(pcm);
+    let out = json!({
+        "channel": "audio",
+        "sample_rate": sample_rate,
+        "data": data,
+    });
+    let Ok(mut line) = serde_json::to_string(&out) else {
+        return;
+    };
+    line.push('\n');
+    let _ = audio_tx.send(line);
+}
+
+/// UDP datagram: `AUD1` + sample rate (u32 LE) + s16le mono bytes, or raw PCM @ 24 kHz.
+fn parse_audio_udp_payload(buf: &[u8]) -> (u64, &[u8]) {
+    if buf.len() >= 10 && buf[..4] == *b"AUD1" {
+        let sr = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        (sr as u64, &buf[8..])
+    } else {
+        (24000, buf)
+    }
+}
+
 async fn handle_ipc_client(
     stream: TcpStream,
     mut broadcast_rx: broadcast::Receiver<String>,
+    mut image_rx: broadcast::Receiver<String>,
+    mut audio_rx: broadcast::Receiver<String>,
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
+    audio_tx: broadcast::Sender<String>,
 ) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -475,13 +1169,60 @@ async fn handle_ipc_client(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            // Image channel has a tiny capacity — Lagged means stale frames
+            // were already dropped; just continue with the newest.
+            recv = image_rx.recv() => {
+                match recv {
+                    Ok(msg) => {
+                        if w.write_all(msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            // Audio channel — moderate capacity; Lagged means the consumer fell
+            // behind and old chunks were dropped (acceptable for a ring buffer).
+            recv = audio_rx.recv() => {
+                match recv {
+                    Ok(msg) => {
+                        if w.write_all(msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
             r = reader.read_line(&mut line) => {
                 match r {
                     Ok(0) => break,
                     Ok(_) => {
                         let trimmed = line.trim();
-                        if !trimmed.is_empty() && ws_tx.send(GatewayToRobot::IpcLine(trimmed.to_string())).is_err() {
-                            break;
+                        if !trimmed.is_empty() {
+                            // Intercept audio_chunk ops: re-broadcast as channel:"audio"
+                            // so other IPC clients (e.g. brain-rot) receive the raw PCM.
+                            // Audio chunks are never forwarded to rosbridge.
+                            if trimmed.contains("\"audio_chunk\"") {
+                                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                    if v.get("op").and_then(|x| x.as_str()) == Some("audio_chunk") {
+                                        let sr = v.get("sample_rate").and_then(|x| x.as_u64()).unwrap_or(24000);
+                                        if let Some(data_str) = v.get("data").and_then(|x| x.as_str()) {
+                                            if let Ok(pcm) = base64::engine::general_purpose::STANDARD
+                                                .decode(data_str.as_bytes())
+                                            {
+                                                broadcast_audio_line(&audio_tx, sr, &pcm);
+                                            }
+                                        }
+                                        line.clear();
+                                        continue;
+                                    }
+                                }
+                            }
+                            if ws_tx.send(GatewayToRobot::IpcLine(trimmed.to_string())).is_err() {
+                                break;
+                            }
                         }
                         line.clear();
                     }
@@ -534,6 +1275,8 @@ async fn handle_skills_client(
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
+    drive_handle: DriveHandle,
+    self_active_arm: Arc<AtomicBool>,
 ) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -644,11 +1387,283 @@ async fn handle_skills_client(
                     }
                 }
             }
+            SkillsRequest::EStop { id } => {
+                // 1. Abort any active drive-to-target path follower.
+                let handle_opt = drive_handle.lock().unwrap().take();
+                if let Some(h) = handle_opt {
+                    h.abort();
+                    info!("estop: drive_to_target aborted");
+                }
+                // 2. Disable IPC arm commands so brain-rot can't move the arm.
+                self_active_arm.store(false, Ordering::Relaxed);
+                // 3. Publish a zero-velocity cmd_vel to the robot.
+                let stop_cmd = r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string();
+                if ws_tx.send(GatewayToRobot::IpcLine(stop_cmd)).is_err() {
+                    warn!("estop: ws_tx channel closed");
+                    json!({"id": id, "ok": false, "error": "robot channel closed"})
+                } else {
+                    info!("estop: zero cmd_vel sent, arm disabled");
+                    // 4. innate-os `brain_client` exposes `/brain/estop` (std_srvs/Trigger): cancel
+                    // skills, zero cmd_vel from Python, torque-off arm — without this, running
+                    // skills can keep publishing after gateway stops IPC.
+                    let ws_brain = ws_tx.clone();
+                    let pend_brain = pending.clone();
+                    tokio::spawn(async move {
+                        let reply = skills_ipc_rosbridge_call(
+                            "brain_estop".to_string(),
+                            &pend_brain,
+                            &ws_brain,
+                            |rid| {
+                                rosbridge::call_service(
+                                    rid,
+                                    "/brain/estop",
+                                    Some("std_srvs/srv/Trigger"),
+                                    Some(json!({})),
+                                )
+                            },
+                            5,
+                        )
+                        .await;
+                        if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            info!("estop: /brain/estop acknowledged");
+                        } else {
+                            warn!(
+                                "estop: /brain/estop unavailable or failed: {}",
+                                reply
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown")
+                            );
+                        }
+                    });
+                    json!({"id": id, "ok": true})
+                }
+            }
         };
 
         let out = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string());
         if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
             break;
+        }
+    }
+}
+
+// ── Planner IPC (port 9845) ────────────────────────────────────────────────────
+
+/// Handle a single request line from a planner IPC client.
+///
+/// FK and IK are computed inline (pure Rust, no shared state).
+/// Drive ops access shared state directly and return the planner result.
+async fn handle_planner_request(
+    line: &str,
+    ws_tx: &mpsc::UnboundedSender<GatewayToRobot>,
+    map_cache: &MapCache,
+    pose_cache: &PoseCache,
+    drive_handle: &DriveHandle,
+    telemetry_tx: &broadcast::Sender<String>,
+    planner_tx: &broadcast::Sender<String>,
+) -> Value {
+    let req: PlannerRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "error": format!("invalid JSON: {e}")}),
+    };
+
+    match req {
+        PlannerRequest::Fk { id, joints } => {
+            if joints.len() != 6 {
+                return json!({"id": id, "ok": false, "error": "joints must be exactly 6 elements"});
+            }
+            let j: [f64; 6] = joints.try_into().unwrap();
+            match kinematics::fk(&j) {
+                Ok((pos, rpy)) => json!({"id": id, "ok": true, "pos": pos, "rpy": rpy}),
+                Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+            }
+        }
+
+        PlannerRequest::Ik { id, x, y, z, up_axis, seed } => {
+            let up = up_axis.map(kinematics::UpAxis::from);
+            let seed_arr: Option<[f64; 6]> = seed.and_then(|v| v.try_into().ok());
+            match kinematics::ik_pos([x, y, z], up, seed_arr) {
+                Ok(j) => json!({"id": id, "ok": true, "joints": j}),
+                Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+            }
+        }
+
+        PlannerRequest::IkWholeBody { id, x, y, z, base_x, base_y, base_theta, up_axis } => {
+            let up = up_axis.map(kinematics::UpAxis::from);
+            match kinematics::ik_whole_body([x, y, z], [base_x, base_y, base_theta], up, None) {
+                Ok(sol) => json!({
+                    "id": id, "ok": true,
+                    "arm_joints": sol.arm_joints,
+                    "base_delta": sol.base_delta,
+                }),
+                Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+            }
+        }
+
+        PlannerRequest::DriveTo { id, goal_x, goal_y, max_speed } => {
+            // Abort any in-flight drive task first
+            if let Some(h) = drive_handle.lock().unwrap().take() {
+                h.abort();
+            }
+
+            let map_val = map_cache.lock().unwrap().clone();
+            let pose_val = pose_cache.lock().unwrap().clone();
+
+            match (map_val, pose_val) {
+                (None, _) => json!({"id": id, "ok": false, "error": "no map available — is /map publishing?"}),
+                (_, None) => json!({"id": id, "ok": false, "error": "no pose available — is /amcl_pose configured?"}),
+                (Some(map_val), Some(pose)) => {
+                    let speed = max_speed.unwrap_or(0.30).clamp(0.05, 1.0);
+                    match planner::OccGrid::from_ros(&map_val, 0.25) {
+                        None => json!({"id": id, "ok": false, "error": "failed to parse OccupancyGrid"}),
+                        Some(grid) => {
+                            match planner::plan(&grid, &pose, goal_x, goal_y, speed, 0.40) {
+                                Err(e) => json!({"id": id, "ok": false, "error": format!("planning failed: {e}")}),
+                                Ok(waypoints) => {
+                                    let path_pts: Vec<Value> = waypoints
+                                        .iter()
+                                        .map(|w| json!({"x": w.x, "y": w.y}))
+                                        .collect();
+                                    let wp_json: Vec<Value> = waypoints
+                                        .iter()
+                                        .map(|w| json!({"x": w.x, "y": w.y, "speed": w.speed}))
+                                        .collect();
+                                    let count = waypoints.len();
+
+                                    // Push nav_path to telemetry clients (conductor-ui backward compat)
+                                    let _ = telemetry_tx.send(json!({
+                                        "channel": "nav_path",
+                                        "topic": "/nav/path",
+                                        "msg": {
+                                            "waypoints": path_pts.clone(),
+                                            "goal": {"x": goal_x, "y": goal_y},
+                                            "max_speed": speed,
+                                        }
+                                    }).to_string() + "\n");
+
+                                    // Push nav_path to planner clients
+                                    let _ = planner_tx.send(json!({
+                                        "channel": "nav_path",
+                                        "waypoints": path_pts,
+                                        "goal": {"x": goal_x, "y": goal_y},
+                                        "max_speed": speed,
+                                    }).to_string() + "\n");
+
+                                    info!(
+                                        "planner IPC drive_to: {} waypoints to ({goal_x:.2},{goal_y:.2}) \
+                                         max_speed={speed:.2} m/s",
+                                        count
+                                    );
+
+                                    let jh = tokio::spawn(drive_task(
+                                        waypoints,
+                                        pose_cache.clone(),
+                                        ws_tx.clone(),
+                                        planner_tx.clone(),
+                                    ));
+                                    *drive_handle.lock().unwrap() = Some(jh.abort_handle());
+
+                                    json!({"id": id, "ok": true, "waypoints": wp_json, "count": count})
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        PlannerRequest::CancelDrive { id } => {
+            let handle_opt = drive_handle.lock().unwrap().take();
+            if let Some(h) = handle_opt {
+                h.abort();
+                // Stop the robot
+                let _ = ws_tx.send(GatewayToRobot::IpcLine(
+                    r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
+                ));
+                // Clear nav_path on telemetry and planner clients
+                let _ = telemetry_tx.send(json!({
+                    "channel": "nav_path", "topic": "/nav/path",
+                    "msg": {"waypoints": [], "goal": null}
+                }).to_string() + "\n");
+                let _ = planner_tx.send(json!({
+                    "channel": "nav_path", "waypoints": [], "goal": null
+                }).to_string() + "\n");
+                let _ = planner_tx.send(json!({
+                    "channel": "drive_status", "state": "cancelled", "progress": 0.0
+                }).to_string() + "\n");
+                info!("planner IPC cancel_drive");
+            }
+            json!({"id": id, "ok": true})
+        }
+
+        PlannerRequest::GetStatus { id } => {
+            let is_running = drive_handle.lock().unwrap().is_some();
+            json!({"id": id, "ok": true, "state": if is_running { "running" } else { "idle" }})
+        }
+    }
+}
+
+/// Serve a single planner IPC client.
+///
+/// The connection is fully **bidirectional**:
+/// - Client → server: one JSON request line at a time; server replies immediately.
+/// - Server → client: unsolicited push lines for `channel:"drive_status"` and
+///   `channel:"nav_path"` events (from `planner_rx`).
+///
+/// FK and IK requests are handled in-process with the `robot-planner` library.
+/// Drive ops share state with the gateway via `map_cache`, `pose_cache`, and
+/// `drive_handle` so they are consistent with the telemetry IPC drive commands.
+async fn handle_planner_client(
+    stream: TcpStream,
+    mut planner_rx: broadcast::Receiver<String>,
+    ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
+    map_cache: MapCache,
+    pose_cache: PoseCache,
+    drive_handle: DriveHandle,
+    telemetry_tx: broadcast::Sender<String>,
+    planner_tx: broadcast::Sender<String>,
+) {
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut req_line = String::new();
+
+    loop {
+        req_line.clear();
+        tokio::select! {
+            push = planner_rx.recv() => {
+                match push {
+                    Ok(msg) => {
+                        if w.write_all(msg.as_bytes()).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            r = reader.read_line(&mut req_line) => {
+                match r {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = req_line.trim().to_string();
+                        if trimmed.is_empty() { continue; }
+                        let reply = handle_planner_request(
+                            &trimmed,
+                            &ws_tx,
+                            &map_cache,
+                            &pose_cache,
+                            &drive_handle,
+                            &telemetry_tx,
+                            &planner_tx,
+                        ).await;
+                        let out = serde_json::to_string(&reply)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        if w.write_all(format!("{out}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -674,29 +1689,98 @@ async fn main() -> Result<()> {
     if let Some(s) = args.ipc_skills {
         cfg.ipc_skills = s;
     }
+    if let Some(s) = args.ipc_planner {
+        cfg.ipc_planner = s;
+    }
+    if args.no_planner {
+        cfg.disable_planner_ipc = true;
+    }
+    if let Some(s) = args.ipc_audio_udp {
+        let s = s.trim();
+        cfg.ipc_audio_udp = if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        };
+    }
 
     let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
     let skills_cache: SkillsSnapshot = Arc::new(Mutex::new(None));
+    let map_cache: MapCache = Arc::new(Mutex::new(None));
+    let pose_cache: PoseCache = Arc::new(Mutex::new(None));
+    let drive_handle: DriveHandle = Arc::new(Mutex::new(None));
 
-    let (broadcast_tx, _) = broadcast::channel::<String>(512);
+    // Telemetry channel: joints, map, pose, skills — moderate capacity, ordered delivery.
+    let (broadcast_tx, _) = broadcast::channel::<String>(128);
+    // Image channel: tiny capacity so stale camera frames are dropped immediately
+    // if a client falls behind, instead of building up a queue of old JPEG blobs.
+    let (image_tx, _) = broadcast::channel::<String>(8);
+    // Audio channel: ~10 s of 20 ms chunks at 24 kHz.  Lagged consumers simply
+    // miss old chunks — brain-rot maintains its own ring buffer anyway.
+    let (audio_tx, _) = broadcast::channel::<String>(512);
+    // Planner channel: drive_status + nav_path events for planner IPC clients.
+    let (planner_tx, _) = broadcast::channel::<String>(64);
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<GatewayToRobot>();
+
+    if let Some(ref bind) = cfg.ipc_audio_udp {
+        let bind = bind.clone();
+        let atx = audio_tx.clone();
+        tokio::spawn(async move {
+            let sock = match UdpSocket::bind(&bind).await {
+                Ok(s) => s,
+                Err(e) => {
+                    error!("audio UDP bind {bind}: {e}");
+                    return;
+                }
+            };
+            info!("audio UDP ingest on {bind} (AUD1 + PCM or raw s16le mono @ 24 kHz)");
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let n = match sock.recv_from(&mut buf).await {
+                    Ok((n, _src)) => n,
+                    Err(e) => {
+                        error!("audio UDP recv: {e}");
+                        continue;
+                    }
+                };
+                let payload = &buf[..n];
+                let (sr, pcm) = parse_audio_udp_payload(payload);
+                if pcm.len() < 2 || pcm.len() % 2 != 0 {
+                    continue;
+                }
+                broadcast_audio_line(&atx, sr, pcm);
+            }
+        });
+    }
 
     let self_active_arm = Arc::new(AtomicBool::new(false));
 
     let cfg_robot = cfg.clone();
     let bcast_robot = broadcast_tx.clone();
+    let img_robot = image_tx.clone();
     let pend_robot = pending.clone();
     let cache_robot = skills_cache.clone();
     let sa_robot = self_active_arm.clone();
+    let ws_tx_robot = ws_tx.clone();
+    let map_robot = map_cache.clone();
+    let pose_robot = pose_cache.clone();
+    let drive_robot = drive_handle.clone();
+    let planner_tx_robot = planner_tx.clone();
     tokio::spawn(async move {
         loop {
             match robot_connection_loop(
                 cfg_robot.clone(),
                 &mut ws_rx,
+                ws_tx_robot.clone(),
                 bcast_robot.clone(),
+                img_robot.clone(),
                 pend_robot.clone(),
                 cache_robot.clone(),
                 sa_robot.clone(),
+                map_robot.clone(),
+                pose_robot.clone(),
+                drive_robot.clone(),
+                planner_tx_robot.clone(),
             )
             .await
             {
@@ -710,12 +1794,23 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&cfg.ipc_telemetry)
         .await
         .with_context(|| format!("bind telemetry IPC {}", cfg.ipc_telemetry))?;
+    let planner_log = if cfg.disable_planner_ipc {
+        "disabled (standalone robot-planner may use ROBOT_PLANNER_IPC)".to_string()
+    } else {
+        cfg.ipc_planner.clone()
+    };
+    let audio_udp_log = cfg
+        .ipc_audio_udp
+        .as_deref()
+        .unwrap_or("(off)");
     info!(
-        "telemetry IPC on {} | skills IPC on {} | robot {}",
-        cfg.ipc_telemetry, cfg.ipc_skills, cfg.robot_ws_url
+        "telemetry IPC on {} | skills IPC on {} | planner IPC on {} | audio UDP {} | robot {}",
+        cfg.ipc_telemetry, cfg.ipc_skills, planner_log, audio_udp_log, cfg.robot_ws_url
     );
 
     let broadcast_tx2 = broadcast_tx.clone();
+    let image_tx2 = image_tx.clone();
+    let audio_tx2 = audio_tx.clone();
     let ws_tx2 = ws_tx.clone();
     tokio::spawn(async move {
         loop {
@@ -723,8 +1818,11 @@ async fn main() -> Result<()> {
                 Ok((stream, addr)) => {
                     info!("telemetry IPC client from {addr}");
                     let rx = broadcast_tx2.subscribe();
+                    let img_rx = image_tx2.subscribe();
+                    let aud_rx = audio_tx2.subscribe();
                     let tx = ws_tx2.clone();
-                    tokio::spawn(handle_ipc_client(stream, rx, tx));
+                    let aud_tx = audio_tx2.clone();
+                    tokio::spawn(handle_ipc_client(stream, rx, img_rx, aud_rx, tx, aud_tx));
                 }
                 Err(e) => {
                     error!("accept error: {e}");
@@ -740,6 +1838,8 @@ async fn main() -> Result<()> {
     let ws_tx3 = ws_tx.clone();
     let pend3 = pending.clone();
     let cache3 = skills_cache.clone();
+    let drive3 = drive_handle.clone();
+    let sa3 = self_active_arm.clone();
     tokio::spawn(async move {
         loop {
             match skills_listener.accept().await {
@@ -748,7 +1848,9 @@ async fn main() -> Result<()> {
                     let tx = ws_tx3.clone();
                     let p = pend3.clone();
                     let c = cache3.clone();
-                    tokio::spawn(handle_skills_client(stream, tx, p, c));
+                    let dh = drive3.clone();
+                    let sa = sa3.clone();
+                    tokio::spawn(handle_skills_client(stream, tx, p, c, dh, sa));
                 }
                 Err(e) => {
                     error!("skills accept error: {e}");
@@ -758,7 +1860,47 @@ async fn main() -> Result<()> {
         }
     });
 
+    // ── Planner IPC listener (optional; standalone `robot-planner` may bind instead) ──
+    if !cfg.disable_planner_ipc {
+        let planner_listener = TcpListener::bind(&cfg.ipc_planner)
+            .await
+            .with_context(|| format!("bind planner IPC {}", cfg.ipc_planner))?;
+        let ws_tx4 = ws_tx.clone();
+        let map4 = map_cache.clone();
+        let pose4 = pose_cache.clone();
+        let drive4 = drive_handle.clone();
+        let bcast4 = broadcast_tx.clone();
+        let planner_tx4 = planner_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match planner_listener.accept().await {
+                    Ok((stream, addr)) => {
+                        info!("planner IPC client from {addr}");
+                        let rx = planner_tx4.subscribe();
+                        let tx = ws_tx4.clone();
+                        let mc = map4.clone();
+                        let pc = pose4.clone();
+                        let dh = drive4.clone();
+                        let bt = bcast4.clone();
+                        let pt = planner_tx4.clone();
+                        tokio::spawn(handle_planner_client(stream, rx, tx, mc, pc, dh, bt, pt));
+                    }
+                    Err(e) => {
+                        error!("planner accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+    } else {
+        info!("planner IPC listener not started (--no-planner / ipc.disable_planner / ROBOT_GATEWAY_NO_PLANNER)");
+    }
+
     tokio::signal::ctrl_c().await?;
     info!("shutting down");
     Ok(())
 }
+
+// NOTE: kinematics and planner modules are provided by the `robot-planner` workspace crate.
+// brain-rot and conductor-ui can connect to the planner IPC port (default 127.0.0.1:9845)
+// to query FK/IK and control navigation independently of the telemetry IPC.

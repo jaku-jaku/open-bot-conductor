@@ -1,5 +1,5 @@
 [workspace]
 resolver = "2"
-members = ["robot-gateway", "teleop", "brain-rot"]
+members = ["robot-gateway", "robot-planner", "teleop", "brain-rot"]
 # Tauri app is its own package (tauri dev/build); not a workspace member.
 exclude = ["conductor-ui/src-tauri"]

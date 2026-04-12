@@ -3,7 +3,7 @@
     "robot-gateway": {
       "command": "python3",
       "args": [
-        "/ABSOLUTE/PATH/TO/not-very-intuitive-robot/not-my-body/mcp-server/robot_gateway_mcp.py"
+        "/ABSOLUTE/PATH/TO/not-very-intuitive-robot/brain-rot/mcp-server/robot_gateway_mcp.py"
       ],
       "env": {
         "ROBOT_GATEWAY_IPC_SKILLS": "127.0.0.1:9843"

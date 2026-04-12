@@ -30,6 +30,14 @@ pub struct GatewayConfig {
     pub robot_ws_url: String,
     pub ipc_telemetry: String,
     pub ipc_skills: String,
+    /// TCP bind for the planner IPC (FK/IK req-rep + nav pub/sub). Env: `ROBOT_PLANNER_IPC`.
+    /// Ignored when [`Self::disable_planner_ipc`] is true (no TCP listener; use standalone `robot-planner`).
+    pub ipc_planner: String,
+    /// When true, do not bind the planner port — run `robot-planner` separately on `ROBOT_PLANNER_IPC`.
+    /// Env: `ROBOT_GATEWAY_NO_PLANNER`; YAML: `ipc.disable_planner: true`.
+    pub disable_planner_ipc: bool,
+    /// UDP bind for binary mic PCM (`AUD1` + sample rate + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`.
+    pub ipc_audio_udp: Option<String>,
     pub topic_joints: String,
     pub topic_map: String,
     /// All compressed image topics to subscribe to (comma-separated in `ROBOT_TOPIC_IMAGES`).
@@ -37,9 +45,30 @@ pub struct GatewayConfig {
     pub topic_cmd_vel: String,
     pub topic_arm_commands: String,
     pub topic_amcl_pose: Option<String>,
+    /// `nav_msgs/msg/Odometry` — wheel odometry from the base (linear/angular velocity + dead-reckoning pose).
+    /// Forwarded as `channel:"odom"`. Env: `ROBOT_TOPIC_ODOM`. Set to null or omit to disable.
+    pub topic_odom: Option<String>,
     pub topic_available_skills: String,
     /// `std_msgs/String` — innate-os `brain_client` subscribes as `/brain/tts`.
     pub topic_brain_tts: String,
+    /// `std_msgs/Int32` — head tilt in degrees; maurice head driver on `/mars/head/set_position`.
+    pub topic_neck_commands: String,
+    /// `std_msgs/String` — speech transcript from `micro_input` → brain_client.
+    /// Gateway subscribes and forwards as `channel:"transcript"` to all IPC clients.
+    pub topic_chat_in: String,
+    /// When set, telemetry IPC `lidar_map_reset` calls this ROS service via rosbridge (e.g. slam_toolbox after kidnap).
+    pub lidar_map_reset_service: Option<String>,
+    /// Full ROS 2 service type for [`Self::lidar_map_reset_service`].
+    pub lidar_map_reset_service_type: String,
+    /// `std_msgs/String` — mode_manager publishes current nav mode (navigation/mapping/mapfree).
+    /// Forwarded to telemetry clients as `channel:"nav_mode"`. Env: `ROBOT_TOPIC_NAV_MODE`.
+    pub topic_nav_mode: String,
+    /// `std_msgs/String` — mode_manager publishes JSON `{"available_maps":[...]}`.
+    /// Forwarded as `channel:"nav_maps"`. Env: `ROBOT_TOPIC_NAV_MAPS`.
+    pub topic_nav_available_maps: String,
+    /// `std_msgs/String` — mode_manager publishes the active map name (or empty string).
+    /// Forwarded as `channel:"nav_current_map"`. Env: `ROBOT_TOPIC_NAV_CURRENT_MAP`.
+    pub topic_nav_current_map: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +82,10 @@ struct FileRoot {
 struct FileIpc {
     telemetry: Option<String>,
     skills: Option<String>,
+    planner: Option<String>,
+    audio_udp: Option<String>,
+    #[serde(default)]
+    disable_planner: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,8 +96,16 @@ struct FileTopics {
     cmd_vel: Option<String>,
     arm_commands: Option<String>,
     amcl_pose: Option<String>,
+    odom: Option<String>,
     available_skills: Option<String>,
     brain_tts: Option<String>,
+    neck_commands: Option<String>,
+    chat_in: Option<String>,
+    lidar_map_reset_service: Option<String>,
+    lidar_map_reset_service_type: Option<String>,
+    nav_mode: Option<String>,
+    nav_available_maps: Option<String>,
+    nav_current_map: Option<String>,
 }
 
 impl GatewayConfig {
@@ -73,6 +114,9 @@ impl GatewayConfig {
             robot_ws_url: normalize_robot_ws_url(""),
             ipc_telemetry: "127.0.0.1:9842".to_string(),
             ipc_skills: "127.0.0.1:9843".to_string(),
+            ipc_planner: "127.0.0.1:9845".to_string(),
+            ipc_audio_udp: None,
+            disable_planner_ipc: false,
             topic_joints: "/mars/arm/state".to_string(),
             topic_map: "/map".to_string(),
             topic_images: vec![
@@ -82,8 +126,16 @@ impl GatewayConfig {
             topic_cmd_vel: "/cmd_vel".to_string(),
             topic_arm_commands: "/mars/arm/commands".to_string(),
             topic_amcl_pose: None,
+            topic_odom: None,
             topic_available_skills: "/brain/available_skills".to_string(),
             topic_brain_tts: "/brain/tts".to_string(),
+            topic_neck_commands: "/mars/head/set_position".to_string(),
+            topic_chat_in: "/brain/chat_in".to_string(),
+            lidar_map_reset_service: Some("/slam_toolbox/clear_changes".to_string()),
+            lidar_map_reset_service_type: "slam_toolbox/srv/Clear".to_string(),
+            topic_nav_mode: "/nav/current_mode".to_string(),
+            topic_nav_available_maps: "/nav/available_maps".to_string(),
+            topic_nav_current_map: "/nav/current_map".to_string(),
         }
     }
 
@@ -115,6 +167,20 @@ impl GatewayConfig {
                 if let Some(s) = ipc.skills {
                     cfg.ipc_skills = s;
                 }
+                if let Some(s) = ipc.planner {
+                    cfg.ipc_planner = s;
+                }
+                if ipc.disable_planner {
+                    cfg.disable_planner_ipc = true;
+                }
+                if let Some(s) = ipc.audio_udp {
+                    let s = s.trim();
+                    cfg.ipc_audio_udp = if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                }
             }
             if let Some(t) = file.topics {
                 if let Some(s) = t.joints {
@@ -142,11 +208,60 @@ impl GatewayConfig {
                         Some(s.to_string())
                     };
                 }
+                if let Some(s) = t.odom {
+                    let s = s.trim();
+                    cfg.topic_odom = if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                }
                 if let Some(s) = t.available_skills {
                     cfg.topic_available_skills = s;
                 }
                 if let Some(s) = t.brain_tts {
                     cfg.topic_brain_tts = s;
+                }
+                if let Some(s) = t.neck_commands {
+                    cfg.topic_neck_commands = s;
+                }
+                if let Some(s) = t.chat_in {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        cfg.topic_chat_in = s.to_string();
+                    }
+                }
+                if let Some(s) = t.lidar_map_reset_service {
+                    let s = s.trim();
+                    cfg.lidar_map_reset_service = if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                }
+                if let Some(s) = t.lidar_map_reset_service_type {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        cfg.lidar_map_reset_service_type = s.to_string();
+                    }
+                }
+                if let Some(s) = t.nav_mode {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        cfg.topic_nav_mode = s.to_string();
+                    }
+                }
+                if let Some(s) = t.nav_available_maps {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        cfg.topic_nav_available_maps = s.to_string();
+                    }
+                }
+                if let Some(s) = t.nav_current_map {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        cfg.topic_nav_current_map = s.to_string();
+                    }
                 }
             }
         }
@@ -167,6 +282,25 @@ impl GatewayConfig {
         }
         if let Ok(s) = std::env::var("ROBOT_GATEWAY_IPC_SKILLS") {
             self.ipc_skills = s;
+        }
+        if let Ok(s) = std::env::var("ROBOT_PLANNER_IPC") {
+            self.ipc_planner = s;
+        }
+        if let Ok(s) = std::env::var("ROBOT_GATEWAY_AUDIO_UDP") {
+            let s = s.trim();
+            self.ipc_audio_udp = if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            };
+        }
+        if let Ok(s) = std::env::var("ROBOT_GATEWAY_NO_PLANNER") {
+            let s = s.trim().to_lowercase();
+            if matches!(s.as_str(), "1" | "true" | "yes" | "on") {
+                self.disable_planner_ipc = true;
+            } else if matches!(s.as_str(), "0" | "false" | "no" | "off" | "") {
+                self.disable_planner_ipc = false;
+            }
         }
         if let Ok(s) = std::env::var("ROBOT_TOPIC_JOINTS") {
             self.topic_joints = s;
@@ -200,11 +334,60 @@ impl GatewayConfig {
                 Some(s.to_string())
             };
         }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_ODOM") {
+            let s = s.trim();
+            self.topic_odom = if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            };
+        }
         if let Ok(s) = std::env::var("ROBOT_TOPIC_AVAILABLE_SKILLS") {
             self.topic_available_skills = s;
         }
         if let Ok(s) = std::env::var("ROBOT_TOPIC_BRAIN_TTS") {
             self.topic_brain_tts = s;
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_NECK_CMD") {
+            self.topic_neck_commands = s;
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_CHAT_IN") {
+            let s = s.trim();
+            if !s.is_empty() {
+                self.topic_chat_in = s.to_string();
+            }
+        }
+        if let Ok(s) = std::env::var("ROBOT_LIDAR_MAP_RESET_SERVICE") {
+            let s = s.trim();
+            self.lidar_map_reset_service = if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            };
+        }
+        if let Ok(s) = std::env::var("ROBOT_LIDAR_MAP_RESET_SERVICE_TYPE") {
+            let s = s.trim();
+            if !s.is_empty() {
+                self.lidar_map_reset_service_type = s.to_string();
+            }
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_NAV_MODE") {
+            let s = s.trim();
+            if !s.is_empty() {
+                self.topic_nav_mode = s.to_string();
+            }
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_NAV_MAPS") {
+            let s = s.trim();
+            if !s.is_empty() {
+                self.topic_nav_available_maps = s.to_string();
+            }
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_NAV_CURRENT_MAP") {
+            let s = s.trim();
+            if !s.is_empty() {
+                self.topic_nav_current_map = s.to_string();
+            }
         }
     }
 

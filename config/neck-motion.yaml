@@ -1,0 +1,132 @@
+# config/neck-motion.yaml
+# Named neck-only motion presets (identified by `tag`).
+#
+# Used by:
+#   conductor-ui — "Neck Controller" → Actions (loads at build time via ?raw)
+#   brain-rot    — ARM agent may set "neck_motion": "<tag>" to run a preset
+#
+# DOF: single neck tilt via IPC op neck_joint_state (angle_deg, integer).
+#      Safe practical range about −25° (look down) … +30° (look up).
+
+neck_motions:
+
+  - tag: nod
+    label: Nod
+    icon: "↕"
+    description: "Quick nod — dip forward then return to level."
+    tags: [gesture, demo]
+    kind: sequence
+    sequence:
+      - { angle_deg: -15, delay_ms: 330 }
+      - { angle_deg: 0, delay_ms: 270 }
+
+  - tag: slow_sweep
+    label: "Slow sweep ↕"
+    icon: "〰"
+    description: "Slow vertical sweep from current tilt down to −25°, up to +30°, then to 0°."
+    tags: [demo]
+    kind: sweep
+    sweep:
+      step_deg: 5
+      step_ms: 230
+      segments:
+        - { start: current, end: -25 }
+        - { start: -25, end: 30 }
+        - { start: 30, end: 0 }
+
+  - tag: nod_twice
+    label: Nod ×2
+    icon: "↕↕"
+    description: "Two full nods in a row."
+    tags: [gesture, nod]
+    kind: sequence
+    sequence:
+      - { angle_deg: -14, delay_ms: 300 }
+      - { angle_deg: 0, delay_ms: 240 }
+      - { angle_deg: -14, delay_ms: 300 }
+      - { angle_deg: 0, delay_ms: 330 }
+
+  - tag: nod_three
+    label: Nod ×3
+    icon: "↕³"
+    description: "Three clear nods — yes, yes, yes."
+    tags: [gesture, nod]
+    kind: sequence
+    sequence:
+      - { angle_deg: -14, delay_ms: 285 }
+      - { angle_deg: 0, delay_ms: 225 }
+      - { angle_deg: -14, delay_ms: 285 }
+      - { angle_deg: 0, delay_ms: 225 }
+      - { angle_deg: -14, delay_ms: 285 }
+      - { angle_deg: 0, delay_ms: 360 }
+
+  - tag: nod_nod_nod
+    label: "Nod nod nod"
+    icon: "∿"
+    description: "Quick emphatic triple nod — smaller, faster bobs."
+    tags: [gesture, nod, cute]
+    kind: sequence
+    sequence:
+      - { angle_deg: -8, delay_ms: 165 }
+      - { angle_deg: 0, delay_ms: 135 }
+      - { angle_deg: -8, delay_ms: 165 }
+      - { angle_deg: 0, delay_ms: 135 }
+      - { angle_deg: -8, delay_ms: 165 }
+      - { angle_deg: 0, delay_ms: 240 }
+
+  - tag: "upset-lookup"
+    label: Upset → look up
+    icon: "😞⤴"
+    description: "Droop down (upset), pause, then slow hopeful look upward."
+    tags: [emotion, dramatic]
+    kind: sequence
+    sequence:
+      - { angle_deg: -22, delay_ms: 675 }
+      - { angle_deg: -22, delay_ms: 420 }
+      - { angle_deg: 5, delay_ms: 525 }
+      - { angle_deg: 18, delay_ms: 600 }
+      - { angle_deg: 8, delay_ms: 420 }
+      - { angle_deg: 0, delay_ms: 330 }
+
+  - tag: upset
+    label: Upset
+    icon: "😞"
+    description: "Slouched low — small unhappy fidget, ends slightly down."
+    tags: [emotion]
+    kind: sequence
+    sequence:
+      - { angle_deg: -18, delay_ms: 480 }
+      - { angle_deg: -22, delay_ms: 420 }
+      - { angle_deg: -20, delay_ms: 600 }
+      - { angle_deg: -18, delay_ms: 750 }
+
+  - tag: "lookdown-shake"
+    label: Look down + shake
+    icon: "〰"
+    description: "Tilt down then rapid small up-down shakes (1-DOF wobble)."
+    tags: [emotion, dramatic]
+    kind: sequence
+    sequence:
+      - { angle_deg: -20, delay_ms: 300 }
+      - { angle_deg: -24, delay_ms: 135 }
+      - { angle_deg: -18, delay_ms: 135 }
+      - { angle_deg: -24, delay_ms: 135 }
+      - { angle_deg: -18, delay_ms: 135 }
+      - { angle_deg: -22, delay_ms: 135 }
+      - { angle_deg: -20, delay_ms: 180 }
+      - { angle_deg: -12, delay_ms: 300 }
+      - { angle_deg: 0, delay_ms: 330 }
+
+  - tag: cute_lookup
+    label: Cute look up
+    icon: "🥺"
+    description: "Quick curious tilt up with a tiny bounce — cute peek."
+    tags: [cute, gesture]
+    kind: sequence
+    sequence:
+      - { angle_deg: 6, delay_ms: 210 }
+      - { angle_deg: 14, delay_ms: 240 }
+      - { angle_deg: 10, delay_ms: 180 }
+      - { angle_deg: 16, delay_ms: 210 }
+      - { angle_deg: 4, delay_ms: 270 }
+      - { angle_deg: 0, delay_ms: 300 }

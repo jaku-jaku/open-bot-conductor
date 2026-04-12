@@ -13,10 +13,11 @@ install:
 build-teleop:
 	cd {{source_directory()}}/.. && cargo build -p teleop
 
-# Dev (Vite + Tauri). Both robot-gateway and brain-rot are built inline via `cargo run` when
-# started from the UI, so no pre-build step is needed here.
+# Dev (Vite + Tauri). Pre-builds `robot-planner` so `target/debug/robot-planner` exists — Conductor’s
+# planner launcher spawns that binary (avoids relying on `cargo` in the GUI app PATH).
 # Unset CI — some shells set CI=1 which breaks the Tauri CLI.
 dev:
+	cd {{source_directory()}}/.. && cargo build -p robot-planner
 	cd {{source_directory()}} && env -u CI npm run tauri dev
 
 # Production web build only

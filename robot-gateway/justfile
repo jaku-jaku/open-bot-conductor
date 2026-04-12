@@ -16,12 +16,21 @@ build-dev:
 # Run gateway: WebSocket to rws on the robot, IPC on localhost:9842
 # Examples: `just robot-gateway::run 192.168.1.10` → ws://192.168.1.10:9090
 #           `just robot-gateway::run ws://192.168.1.10:9090`
+# With standalone robot-planner on 9845: append ` -- --no-planner` (or ROBOT_GATEWAY_NO_PLANNER=1).
 run robot_ws_url *extra:
 	cd {{justfile_directory()}} && cargo run -p robot-gateway -- --robot-ws-url {{robot_ws_url}} {{extra}}
 
 # Same as `run` but release binary
 launch robot_ws_url *extra:
 	cd {{justfile_directory()}} && cargo run -p robot-gateway --release -- --robot-ws-url {{robot_ws_url}} {{extra}}
+
+# Kill every `robot-gateway` process (TERM then KILL). No prompts — use when IPC ports are stuck.
+stop:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	pkill -TERM -x robot-gateway 2>/dev/null || true
+	sleep 0.25
+	pkill -KILL -x robot-gateway 2>/dev/null || true
 
 # Lint
 check:

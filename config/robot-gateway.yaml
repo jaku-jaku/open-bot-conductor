@@ -9,22 +9,52 @@ robot_ws_url: ws://127.0.0.1:9090
 ipc:
   # Telemetry + fire-and-forget commands (cmd_vel, arm_joint_state); server pushes ros topics as NDJSON.
   telemetry: "127.0.0.1:9842"
+  # Optional: UDP bind for mic PCM from Jetson (binary AUD1 + s16le). Empty / omit = off.
+  # On the robot set env ROBOT_GATEWAY_AUDIO_UDP=<laptop_ip>:9850 (same port) so micro_input sends here.
+  # audio_udp: "0.0.0.0:9850"
   # Request/reply: one JSON line in, one JSON line out (skills cache, call_service, send_action_goal).
   # Discovery (needs rosapi next to rosbridge): {"op":"list_topics","id":"1"} | list_services | list_nodes
   skills: "127.0.0.1:9843"
+  # Planner IPC: FK/IK req-rep + nav pub/sub (drive_to, cancel_drive, drive_status push).
+  # brain-rot and conductor-ui can connect here to query kinematics and control navigation.
+  planner: "127.0.0.1:9845"
+  # When true, gateway does not bind planner TCP — run standalone `robot-planner` on `planner` / ROBOT_PLANNER_IPC
+  # (or CLI `robot-gateway --no-planner`, env ROBOT_GATEWAY_NO_PLANNER=1).
+  # disable_planner: false
 
 topics:
   joints: /mars/arm/state
   map: /map
   images:
     - /mars/main_camera/left/image_raw/compressed
+    - /mars/main_camera/right/image_raw/compressed
     - /mars/arm/image_raw/compressed
   cmd_vel: /cmd_vel
   # std_msgs/Float64MultiArray — matches maurice_arm `arm` (not JointState on commands2).
   arm_commands: /mars/arm/commands
   # Set to null or omit if unused.
   amcl_pose: /amcl_pose
+  # nav_msgs/Odometry — wheel odometry (base motor velocity + dead-reckoning pose).
+  # Forwarded to brain-rot as channel:"odom" so nav/voice agents see actual base velocity and effort.
+  # Set to null or omit to disable.
+  odom: /odom
   # brain_messages/AvailableSkills — cached for the skills IPC port.
   available_skills: /brain/available_skills
   # std_msgs/String — brain_client TTS subscription (telemetry IPC: op brain_tts).
   brain_tts: /brain/tts
+  # std_msgs/Int32 — head tilt driver (telemetry IPC: op neck_joint_state, angle_deg in degrees).
+  neck_commands: /mars/head/set_position
+  # std_msgs/String — speech transcript (micro_input → OpenAI → brain_client → here).
+  # Forwarded to all IPC clients as channel:"transcript" with msg.data = transcript text.
+  chat_in: /brain/chat_in
+  # Telemetry IPC op `lidar_map_reset` → rosbridge `call_service` (after kidnap / remapped SLAM state).
+  # Set to null to only stop the base and cancel drive without calling ROS.
+  lidar_map_reset_service: /slam_toolbox/clear_changes
+  lidar_map_reset_service_type: slam_toolbox/srv/Clear
+  # mode_manager status topics (std_msgs/String) — forwarded to conductor-ui telemetry stream.
+  # channel:"nav_mode"        → msg.data = "navigation" | "mapping" | "mapfree"
+  # channel:"nav_maps"        → msg.data = JSON {"available_maps":[...]}
+  # channel:"nav_current_map" → msg.data = active map name (or "")
+  nav_mode: /nav/current_mode
+  nav_available_maps: /nav/available_maps
+  nav_current_map: /nav/current_map

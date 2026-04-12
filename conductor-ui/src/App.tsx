@@ -2,6 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { JointCharts, type JointSample } from "./JointCharts";
+import { MauriceRobotViewer } from "./MauriceRobotViewer";
+import { playEmotionKeyframes } from "./emotionPlayback";
+import {
+  animationEmotions,
+  emotionsYamlError,
+  EMOTIONS,
+  getArmPose6,
+  lastArmPose6,
+  pickRandomVoiceLine,
+  poseEmotions,
+  emotionByName,
+} from "./emotionsConfig";
+import {
+  NECK_MOTIONS,
+  neckMotionByTag,
+  neckMotionYamlError,
+} from "./neckMotionConfig";
+import { playNeckMotionPreset } from "./neckMotionPlayback";
+import { parseAudioTelemetryLine, pcm16MonoRms } from "./audioTelemetry";
+import { IpcAudioSpeaker } from "./ipcAudioSpeaker";
 
 type TelemetryLine = {
   channel: string;
@@ -21,6 +41,15 @@ type SkillInfo = {
   inputs_json?: string;
   in_training?: boolean;
 };
+
+const JOINT_CTRL_DEFS = [
+  { name: "joint1", min: -1.5708, max: 1.5708 },
+  { name: "joint2", min: -1.5708, max: 1.22 },
+  { name: "joint3", min: -1.5708, max: 1.7453 },
+  { name: "joint4", min: -1.9199, max: 1.7453 },
+  { name: "joint5", min: -1.5708, max: 1.5708 },
+  { name: "joint6", min: -0.8727, max: 0.3491 },
+] as const;
 
 function parseAvailableSkillsReply(raw: string): SkillInfo[] | null {
   try {
@@ -65,8 +94,39 @@ function readStoredIpcSkillsAddr(): string {
   return "127.0.0.1:9843";
 }
 
+function readStoredIpcPlannerAddr(): string {
+  try {
+    const v = localStorage.getItem("conductor_ipc_planner");
+    if (v != null && v.trim() !== "") return v.trim();
+  } catch {
+    /* ignore */
+  }
+  return "127.0.0.1:9845";
+}
+
+function readStoredGatewayNoPlanner(): boolean {
+  try {
+    const v = localStorage.getItem("conductor_gateway_no_planner");
+    if (v === "1") return true;
+    if (v === "0") return false;
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
 /** NDJSON line for display: redact huge image/map payloads, pretty-print. */
 function redactTelemetryForPreview(line: TelemetryLine): Record<string, unknown> {
+  const raw = line as unknown as Record<string, unknown>;
+  if (raw.channel === "audio") {
+    const sr = typeof raw.sample_rate === "number" ? raw.sample_rate : "—";
+    const d = raw.data;
+    return {
+      channel: "audio",
+      sample_rate: sr,
+      data: typeof d === "string" ? `[base64, ${d.length} chars]` : d,
+    };
+  }
   const out: Record<string, unknown> = {
     channel: line.channel,
     topic: line.topic,
@@ -295,6 +355,70 @@ function cellGray(v: number): number {
   return 255 - Math.round((v / 100) * 255);
 }
 
+/** Extract yaw (radians) from a ROS quaternion. */
+function quatToYaw(x: number, y: number, z: number, w: number): number {
+  return Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+}
+
+/**
+ * Overlay the robot position + heading arrow on an already-drawn occupancy grid canvas.
+ * Uses the map `info` block (resolution, origin, width, height) to convert world → pixel.
+ * The ROS map has y+ pointing up; the canvas has y+ pointing down, so py is flipped.
+ */
+function drawRobotMarker(
+  canvas: HTMLCanvasElement,
+  info: Record<string, unknown>,
+  worldX: number,
+  worldY: number,
+  yaw: number,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const height = Number(info.height) || 0;
+  const resolution = Number(info.resolution) || 0.05;
+  const origin = info.origin as Record<string, unknown> | undefined;
+  const originPos = origin?.position as Record<string, unknown> | undefined;
+  const originX = Number(originPos?.x ?? 0);
+  const originY = Number(originPos?.y ?? 0);
+
+  const px = (worldX - originX) / resolution;
+  const py = height - (worldY - originY) / resolution;
+
+  const r = Math.max(5, Math.min(14, height * 0.02));
+
+  // Body circle
+  ctx.beginPath();
+  ctx.arc(px, py, r, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(0, 180, 255, 0.85)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Heading arrow shaft — canvas y+ is down so negate sin
+  const arrowLen = r * 2.4;
+  const ax = px + Math.cos(yaw) * arrowLen;
+  const ay = py - Math.sin(yaw) * arrowLen;
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(ax, ay);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  // Arrowhead barbs
+  const bLen = r * 0.75;
+  ctx.beginPath();
+  ctx.moveTo(ax, ay);
+  ctx.lineTo(ax + Math.cos(yaw + 2.5) * bLen, ay - Math.sin(yaw + 2.5) * bLen);
+  ctx.moveTo(ax, ay);
+  ctx.lineTo(ax + Math.cos(yaw - 2.5) * bLen, ay - Math.sin(yaw - 2.5) * bLen);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+}
+
 function drawOccupancyGrid(
   canvas: HTMLCanvasElement,
   msg: Record<string, unknown>,
@@ -330,6 +454,113 @@ function drawOccupancyGrid(
   return null;
 }
 
+// ── Nav overlay helpers ───────────────────────────────────────────────────────
+
+/** World-frame → canvas pixel (accounts for ROS y-up vs canvas y-down). */
+function worldToCanvas(
+  worldX: number,
+  worldY: number,
+  info: Record<string, unknown>,
+): { px: number; py: number } {
+  const height = Number(info.height) || 0;
+  const resolution = Number(info.resolution) || 0.05;
+  const origin = info.origin as Record<string, unknown> | undefined;
+  const originPos = origin?.position as Record<string, unknown> | undefined;
+  return {
+    px: (worldX - Number(originPos?.x ?? 0)) / resolution,
+    py: height - (worldY - Number(originPos?.y ?? 0)) / resolution,
+  };
+}
+
+/** Canvas pixel → world-frame. Inverse of `worldToCanvas`. */
+function canvasToWorld(
+  px: number,
+  py: number,
+  info: Record<string, unknown>,
+): { worldX: number; worldY: number } {
+  const height = Number(info.height) || 0;
+  const resolution = Number(info.resolution) || 0.05;
+  const origin = info.origin as Record<string, unknown> | undefined;
+  const originPos = origin?.position as Record<string, unknown> | undefined;
+  return {
+    worldX: Number(originPos?.x ?? 0) + px * resolution,
+    worldY: Number(originPos?.y ?? 0) + (height - py) * resolution,
+  };
+}
+
+/**
+ * Draw the planned nav path (dashed polyline + waypoint dots) and/or the
+ * drive target ball on top of an already-drawn map canvas.
+ */
+function drawNavOverlay(
+  canvas: HTMLCanvasElement,
+  info: Record<string, unknown>,
+  navPath: Array<{ x: number; y: number }> | null,
+  navTarget: { worldX: number; worldY: number } | null,
+): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const height = Number(info.height) || 0;
+
+  // Planned-path polyline
+  if (navPath && navPath.length > 1) {
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = "rgba(0, 255, 160, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    navPath.forEach((wp, i) => {
+      const { px, py } = worldToCanvas(wp.x, wp.y, info);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Small waypoint dots
+    ctx.fillStyle = "rgba(0, 255, 160, 0.55)";
+    for (const wp of navPath) {
+      const { px, py } = worldToCanvas(wp.x, wp.y, info);
+      ctx.beginPath();
+      ctx.arc(px, py, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Target ball with crosshair
+  if (navTarget) {
+    const { px, py } = worldToCanvas(navTarget.worldX, navTarget.worldY, info);
+    const r = Math.max(6, height * 0.015);
+
+    // Outer pulse glow
+    ctx.beginPath();
+    ctx.arc(px, py, r + 5, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255, 90, 0, 0.18)";
+    ctx.fill();
+
+    // Ball body
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255, 115, 0, 0.92)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Crosshair lines
+    ctx.beginPath();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.moveTo(px - r - 5, py);
+    ctx.lineTo(px + r + 5, py);
+    ctx.moveTo(px, py - r - 5);
+    ctx.lineTo(px, py + r + 5);
+    ctx.stroke();
+  }
+}
+
 export default function App() {
   const [addr, setAddr] = useState(readStoredIpcTelemetryAddr);
   const [connected, setConnected] = useState(false);
@@ -349,8 +580,24 @@ export default function App() {
   /** topic → measured update rate (Hz), rolling window */
   const [cameraHz, setCameraHz] = useState<Record<string, number>>({});
   const mapCanvasRef = useRef<HTMLCanvasElement>(null);
+  /** Last received OccupancyGrid msg — retained so the robot marker can be redrawn on new poses. */
+  const lastMapMsgRef = useRef<Record<string, unknown> | null>(null);
+  /** Latest AMCL pose in world coordinates. */
+  const robotPoseRef = useRef<{ worldX: number; worldY: number; yaw: number } | null>(null);
+  /** Display string for the status bar — updated when pose arrives. */
+  const [robotPoseDisplay, setRobotPoseDisplay] = useState<string | null>(null);
+  /** Navigation target set by clicking the map (world frame, metres). */
+  const navTargetRef = useRef<{ worldX: number; worldY: number } | null>(null);
+  /** Planned trajectory waypoints received from robot-gateway (world frame). */
+  const navPathRef = useRef<Array<{ x: number; y: number; speed?: number }> | null>(null);
+  /** Display string shown in the map status bar when a drive target is active. */
+  const [navTargetDisplay, setNavTargetDisplay] = useState<string | null>(null);
   const cameraBlobUrlsRef = useRef<Record<string, string>>({});
   const cameraFrameTimesRef = useRef<Record<string, number[]>>({});
+  /** Pending frames buffered between IPC events and the next animation-frame flush. */
+  const pendingCameraFrameRef = useRef<Record<string, string>>({});
+  const pendingCameraHzRef = useRef<Record<string, number>>({});
+  const cameraRafRef = useRef<number | null>(null);
   /** cmd_vel: linear x (m/s), angular z (rad/s) — Twist uses SI units */
   const [linear, setLinear] = useState(0.08);
   const [angular, setAngular] = useState(0.35);
@@ -362,6 +609,18 @@ export default function App() {
   const [ipcMsgCount, setIpcMsgCount] = useState(0);
   const [ipcHz, setIpcHz] = useState(0);
   const ipcHzWindowRef = useRef(0);
+  /** Receive times for gateway `channel: "audio"` lines (robot mic PCM via IPC). */
+  const audioChunkTimesRef = useRef<number[]>([]);
+  const ipcSpeakerRef = useRef<IpcAudioSpeaker | null>(null);
+  const playIpcOnSpeakerRef = useRef(false);
+  const [playIpcOnSpeaker, setPlayIpcOnSpeaker] = useState(false);
+  const [audioIpc, setAudioIpc] = useState<{
+    chunks: number;
+    hz: number | null;
+    sampleRate: number;
+    /** Normalized RMS (~0..1) of last chunk. */
+    level: number;
+  } | null>(null);
   const [skillsAddr, setSkillsAddr] = useState(readStoredIpcSkillsAddr);
   const [skillAction, setSkillAction] = useState("execute_skill");
   const [skillId, setSkillId] = useState("innate-os/arm_zero_position");
@@ -394,6 +653,40 @@ export default function App() {
   const [brainTtsText, setBrainTtsText] = useState("");
   const [brainTtsStatus, setBrainTtsStatus] = useState<string | null>(null);
   const [armUtilsReply, setArmUtilsReply] = useState<string | null>(null);
+  /** Manual joint slider positions (radians) for the Joint Controller panel. */
+  const [jointSliders, setJointSliders] = useState<number[]>([0, 0, 0, 0, 0, 0]);
+
+  /** Neck tilt in degrees: negative = look down, positive = look up. Range -25 to +30. */
+  const [neckAngleDeg, setNeckAngleDeg] = useState(0);
+  /** True while a nod or sweep animation is in progress. */
+  const [neckBusy, setNeckBusy] = useState(false);
+
+  /** True while an emotion arm animation is running. */
+  const [armBusy, setArmBusy] = useState(false);
+  /** Which emotion is actively playing (for button highlight). */
+  const [activeEmotion, setActiveEmotion] = useState<string | null>(null);
+
+  /** E-STOP overlay state. */
+  const [estopBusy, setEstopBusy] = useState(false);
+  const [estopResult, setEstopResult] = useState<"ok" | "err" | null>(null);
+  const [estopErrHint, setEstopErrHint] = useState<string | null>(null);
+  const estopResultTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** End-effector Cartesian target (URDF frame, metres). Orientation is fixed: pitch=0.5 (grip down). */
+  const [eeTarget, setEeTarget] = useState({ x: 0.41, y: -0.06, z: 0.21 });
+  const EE_FIXED_ROLL = 0.0;
+  const EE_FIXED_PITCH = 0.5;
+  const EE_FIXED_YAW = 0.0;
+  /** When true, every eeTarget change auto-sends arm_cartesian (trajectory following). */
+  const [eeSync, setEeSync] = useState(false);
+  const eeAutoSendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** Whole-body mode: EE target is in world frame; solver moves arm + base jointly. */
+  const [wholeBodyMode, setWholeBodyMode] = useState(false);
+  /** Base goal for the "drive to target" keypoint follower — world frame (metres). */
+  const [baseTarget, setBaseTarget] = useState<{ worldX: number; worldY: number } | null>(null);
+  /** Auto-drive loop handle. When running, sends cmd_vel at ~5 Hz until close enough. */
+  const autoDriveRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   /** When true, robot-gateway applies IPC `arm_joint_state` (brain-rot / Conductor stream). */
   const [selfActiveArm, setSelfActiveArm] = useState(() => {
@@ -422,9 +715,41 @@ export default function App() {
   const [brainRotAddr, setBrainRotAddr] = useState("127.0.0.1:9844");
   const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
 
+  // ── AI agent timeline (brain_trace channel from brain-rot → gateway) ──────
+  type BrainTraceEntry = {
+    ts: number;
+    agent: string;
+    event: string;
+    elapsed_ms: number | null;
+    model: string | null;
+    detail: unknown;
+  };
+  const [brainTraceLog, setBrainTraceLog] = useState<BrainTraceEntry[]>([]);
+  const brainTraceMaxEntries = 200;
+
+  // ── Speech transcript log (channel:"transcript" from /brain/chat_in) ────────
+  type TranscriptEntry = { ts: number; text: string };
+  const [transcriptLog, setTranscriptLog] = useState<TranscriptEntry[]>([]);
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const transcriptMaxEntries = 100;
+  // Latest transcript shown as a speech bubble in the 3D view; auto-clears after 6 s.
+  const [visibleTranscript, setVisibleTranscript] = useState<string | null>(null);
+  const transcriptBubbleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── Mapping / Navigation status (from mode_manager topics) ───────────────
+  const [navMode, setNavMode] = useState<string | null>(null);
+  const [navAvailableMaps, setNavAvailableMaps] = useState<string[]>([]);
+  const [navCurrentMap, setNavCurrentMap] = useState<string | null>(null);
+  const [navSaveMapName, setNavSaveMapName] = useState("");
+  const [navChangeMapTarget, setNavChangeMapTarget] = useState("");
+  const [navDeleteMapTarget, setNavDeleteMapTarget] = useState("");
+  const [navSvcBusy, setNavSvcBusy] = useState(false);
+  const [navSvcReply, setNavSvcReply] = useState<{ ok: boolean; message: string } | null>(null);
+
   /** Repo root path (display only). */
   const [workspaceRoot, setWorkspaceRoot] = useState("");
   const [rgRunning, setRgRunning] = useState(false);
+  const [rpRunning, setRpRunning] = useState(false);
   const [brRunning, setBrRunning] = useState(false);
   const [rgConfig, setRgConfig] = useState("config/robot-gateway.yaml");
   /** Optional full `ws://…` — when set, overrides robot IP + port. */
@@ -433,6 +758,9 @@ export default function App() {
   const [rosbridgePort, setRosbridgePort] = useState(readStoredRosbridgePort);
   const [rgIpcTel, setRgIpcTel] = useState("127.0.0.1:9842");
   const [rgIpcSkills, setRgIpcSkills] = useState("127.0.0.1:9843");
+  const [rgIpcPlanner, setRgIpcPlanner] = useState(readStoredIpcPlannerAddr);
+  /** When true, gateway does not bind planner TCP so standalone robot-planner can use the same address. */
+  const [rgGatewayNoPlanner, setRgGatewayNoPlanner] = useState(readStoredGatewayNoPlanner);
   const [brIpc, setBrIpc] = useState("127.0.0.1:9842");
   const [brCharacter, setBrCharacter] = useState("config/character.yaml");
   const [brSecrets, setBrSecrets] = useState("secret.env");
@@ -442,7 +770,99 @@ export default function App() {
   const serviceLogIdRef = useRef(0);
   const logViewportRef = useRef<HTMLDivElement>(null);
   const [logPanelOpen, setLogPanelOpen] = useState(true);
+  const [logTab, setLogTab] = useState<"logs" | "timeline">("logs");
   const [servicesBusy, setServicesBusy] = useState(false);
+  /** When a service is running, left-panel cards can hide config fields; reset to open when it stops. */
+  const [leftSvcDetailsOpen, setLeftSvcDetailsOpen] = useState({
+    gateway: true,
+    planner: true,
+    brain: true,
+    client: true,
+  });
+  const [jointOverlayOpen, setJointOverlayOpen] = useState(true);
+
+  /** Resizable panels: pixel widths with drag handles */
+  const [leftWidth, setLeftWidth] = useState(290);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const leftWidthBeforeCollapse = useRef(290);
+  const [rightWidth, setRightWidth] = useState(310);
+  const draggingRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(null);
+
+  // ── Brain trace Gantt timeline data ───────────────────────────────────────
+  type TimelineCycle = {
+    startTs: number; endTs: number; inProgress: boolean;
+    event: string; model: string | null; elapsedMs: number | null;
+  };
+  type TimelineLane = { agent: string; cycles: TimelineCycle[] };
+
+  const timelineData = useMemo((): { lanes: TimelineLane[]; minTs: number; maxTs: number } | null => {
+    if (brainTraceLog.length === 0) return null;
+    const now = Date.now();
+    const windowMs = 90_000;
+    const entries = brainTraceLog.filter(e => e.ts >= now - windowMs);
+    if (entries.length === 0) return null;
+
+    const agentOrder = ["arm", "nav", "voice", "single"];
+    const agentsInLog = [...new Set(entries.map(e => e.agent))];
+    const agents = [
+      ...agentOrder.filter(a => agentsInLog.includes(a)),
+      ...agentsInLog.filter(a => !agentOrder.includes(a)),
+    ];
+
+    const lanesMap: Record<string, TimelineCycle[]> = {};
+    for (const agent of agents) {
+      lanesMap[agent] = [];
+      let start: BrainTraceEntry | null = null;
+      for (const e of entries.filter(e => e.agent === agent)) {
+        if (e.event === "cycle_start") {
+          start = e;
+        } else if (start && (e.event === "response" || e.event === "parsed" || e.event.includes("error"))) {
+          lanesMap[agent].push({ startTs: start.ts, endTs: e.ts, inProgress: false, event: e.event, model: e.model, elapsedMs: e.elapsed_ms });
+          start = null;
+        }
+      }
+      if (start) {
+        lanesMap[agent].push({ startTs: start.ts, endTs: now, inProgress: true, event: "…", model: null, elapsedMs: null });
+      }
+    }
+
+    const minTs = Math.min(...entries.map(e => e.ts));
+    return { lanes: agents.map(a => ({ agent: a, cycles: lanesMap[a] })), minTs, maxTs: now };
+  }, [brainTraceLog]);
+
+  // ── Per-agent latency statistics (full log, not windowed) ─────────────────
+  const agentStats = useMemo(() => {
+    const VLM_AGENTS = ["arm", "nav", "voice"] as const;
+    type AgentKey = typeof VLM_AGENTS[number];
+    type Stat = { count: number; last: number | null; avg: number | null; min: number | null; max: number | null; p50: number | null };
+
+    const result = {} as Record<AgentKey, Stat>;
+    for (const agent of VLM_AGENTS) {
+      const samples: number[] = [];
+      let start: BrainTraceEntry | null = null;
+      for (const e of brainTraceLog.filter(e => e.agent === agent)) {
+        if (e.event === "cycle_start") { start = e; }
+        else if (start && (e.event === "response" || e.event === "parsed") && e.elapsed_ms != null) {
+          samples.push(e.elapsed_ms);
+          start = null;
+        }
+      }
+      if (samples.length === 0) {
+        result[agent] = { count: 0, last: null, avg: null, min: null, max: null, p50: null };
+      } else {
+        const sorted = [...samples].sort((a, b) => a - b);
+        result[agent] = {
+          count: samples.length,
+          last: samples[samples.length - 1]!,
+          avg: samples.reduce((s, v) => s + v, 0) / samples.length,
+          min: sorted[0]!,
+          max: sorted[sorted.length - 1]!,
+          p50: sorted[Math.floor(sorted.length / 2)]!,
+        };
+      }
+    }
+    return result;
+  }, [brainTraceLog]);
 
   const effectiveRobotWsUrl = useMemo(() => {
     const manual = rgWsUrl.trim();
@@ -455,6 +875,14 @@ export default function App() {
         : 9090;
     return `ws://${ip}:${p}`;
   }, [robotIp, rosbridgePort, rgWsUrl]);
+
+  useEffect(() => {
+    if (transcriptLog.length === 0) return;
+    const latest = transcriptLog[transcriptLog.length - 1]!;
+    setVisibleTranscript(latest.text);
+    if (transcriptBubbleTimer.current) clearTimeout(transcriptBubbleTimer.current);
+    transcriptBubbleTimer.current = setTimeout(() => setVisibleTranscript(null), 6000);
+  }, [transcriptLog]);
 
   useEffect(() => {
     try {
@@ -473,6 +901,36 @@ export default function App() {
   }, [rosbridgePort]);
 
   useEffect(() => {
+    if (rgRunning) {
+      setLeftSvcDetailsOpen((s) => ({ ...s, gateway: false }));
+    } else {
+      setLeftSvcDetailsOpen((s) => ({ ...s, gateway: true }));
+    }
+  }, [rgRunning]);
+
+  useEffect(() => {
+    if (rpRunning) {
+      setLeftSvcDetailsOpen((s) => ({ ...s, planner: false }));
+    } else {
+      setLeftSvcDetailsOpen((s) => ({ ...s, planner: true }));
+    }
+  }, [rpRunning]);
+
+  useEffect(() => {
+    if (brRunning) {
+      setLeftSvcDetailsOpen((s) => ({ ...s, brain: false }));
+    } else {
+      setLeftSvcDetailsOpen((s) => ({ ...s, brain: true }));
+    }
+  }, [brRunning]);
+
+  useEffect(() => {
+    if (!connected) {
+      setLeftSvcDetailsOpen((s) => ({ ...s, client: true }));
+    }
+  }, [connected]);
+
+  useEffect(() => {
     try {
       localStorage.setItem("conductor_ipc_telemetry", addr.trim());
     } catch {
@@ -487,6 +945,22 @@ export default function App() {
       /* ignore */
     }
   }, [skillsAddr]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_ipc_planner", rgIpcPlanner.trim());
+    } catch {
+      /* ignore */
+    }
+  }, [rgIpcPlanner]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_gateway_no_planner", rgGatewayNoPlanner ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [rgGatewayNoPlanner]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -506,6 +980,12 @@ export default function App() {
   }, []);
 
   const clearAllCameras = useCallback(() => {
+    if (cameraRafRef.current !== null) {
+      cancelAnimationFrame(cameraRafRef.current);
+      cameraRafRef.current = null;
+    }
+    pendingCameraFrameRef.current = {};
+    pendingCameraHzRef.current = {};
     for (const t of Object.keys(cameraBlobUrlsRef.current)) {
       revokeTopicBlob(t);
     }
@@ -550,6 +1030,186 @@ export default function App() {
       setLastError(String(e));
     }
   }, []);
+
+  const sendJointSliders = useCallback(async (positions: number[]) => {
+    const line = JSON.stringify({ op: "arm_joint_state", position: positions });
+    try {
+      await invoke("gateway_send", { line });
+    } catch (e) {
+      setLastError(String(e));
+    }
+  }, []);
+
+  const sendNeckAngle = useCallback(async (angleDeg: number) => {
+    const line = JSON.stringify({ op: "neck_joint_state", angle_deg: Math.round(angleDeg) });
+    try {
+      await invoke("gateway_send", { line });
+    } catch (e) {
+      setLastError(String(e));
+    }
+  }, []);
+
+  const playNeckMotionByTag = useCallback(
+    async (tag: string) => {
+      if (neckBusy) return;
+      const motion = neckMotionByTag.get(tag);
+      if (!motion) return;
+      setNeckBusy(true);
+      try {
+        const endDeg = await playNeckMotionPreset(motion, sendNeckAngle, neckAngleDeg);
+        setNeckAngleDeg(endDeg);
+      } finally {
+        setNeckBusy(false);
+      }
+    },
+    [neckBusy, neckAngleDeg, sendNeckAngle],
+  );
+
+  /**
+   * Smoothly move the arm from the current measured position to a target pose.
+   * Interpolates over ~700 ms at ~25 fps (18 steps). Does nothing if not connected or arm IPC is off.
+   */
+  const playEmotionPose = useCallback(async (name: string) => {
+    if (armBusy) return;
+    const target = getArmPose6(name);
+    if (!target) return;
+    setArmBusy(true);
+    setActiveEmotion(name);
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const STEPS = 18;
+    const STEP_MS = 40;
+    try {
+      // Snapshot current position (fall back to zeros if no live data)
+      const live = jointLiveRef.current;
+      const start = live && live.position.length >= 6
+        ? live.position.slice(0, 6)
+        : [0, 0, 0, 0, 0, 0];
+      for (let s = 1; s <= STEPS; s++) {
+        const t = s / STEPS;
+        const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t; // ease-in-out
+        const pos = start.map((sv, i) => sv + (target[i]! - sv) * ease);
+        const line = JSON.stringify({ op: "arm_joint_state", position: pos });
+        try { await invoke("gateway_send", { line }); } catch { /* ignore */ }
+        await sleep(STEP_MS);
+      }
+      // Ensure we land exactly on target
+      await invoke("gateway_send", {
+        line: JSON.stringify({ op: "arm_joint_state", position: target }),
+      }).catch(() => { /* ignore */ });
+      setJointSliders(target.map((v) => +v.toFixed(4)));
+    } finally {
+      setArmBusy(false);
+      setActiveEmotion(null);
+    }
+  }, [armBusy, jointLiveRef]);
+
+  /** Multi-keyframe emotion from config/emotions.yaml (wave, fist_pump, look_around, …). */
+  const playEmotionAnimation = useCallback(
+    async (name: string) => {
+      if (armBusy) return;
+      const em = emotionByName.get(name);
+      if (!em || em.keyframes.length < 2) return;
+      setArmBusy(true);
+      setActiveEmotion(name);
+      const sendLine = async (line: string) => {
+        try {
+          await invoke("gateway_send", { line });
+        } catch {
+          /* ignore */
+        }
+      };
+      try {
+        await playEmotionKeyframes(em, sendLine);
+        const last = lastArmPose6(em);
+        if (last) setJointSliders(last.map((v) => +v.toFixed(4)));
+      } finally {
+        setArmBusy(false);
+        setActiveEmotion(null);
+      }
+    },
+    [armBusy],
+  );
+
+  const sendArmCartesian = useCallback(async (
+    x: number, y: number, z: number,
+    roll: number, pitch: number, yaw: number,
+  ) => {
+    if (wholeBodyMode && robotPoseRef.current) {
+      const { worldX: bx, worldY: by, yaw: bt } = robotPoseRef.current;
+      const line = JSON.stringify({
+        op: "arm_cartesian_world", x, y, z,
+        base_x: bx, base_y: by, base_theta: bt,
+      });
+      try { await invoke("gateway_send", { line }); }
+      catch (e) { setLastError(String(e)); }
+    } else {
+      const line = JSON.stringify({ op: "arm_cartesian", x, y, z, roll, pitch, yaw });
+      try { await invoke("gateway_send", { line }); }
+      catch (e) { setLastError(String(e)); }
+    }
+  }, [wholeBodyMode, robotPoseRef]);
+
+  /** Drive-to-base-target: sends a proportional cmd_vel toward baseTarget (world frame). */
+  const sendBaseTargetCmdVel = useCallback(async () => {
+    const pose = robotPoseRef.current;
+    if (!pose || !baseTarget) return;
+    const dx = baseTarget.worldX - pose.worldX;
+    const dy = baseTarget.worldY - pose.worldY;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 0.05) {
+      // Close enough — stop
+      try { await invoke("gateway_send", { line: JSON.stringify({ op: "cmd_vel", linear_x: 0, angular_z: 0 }) }); }
+      catch { /* ignore */ }
+      return;
+    }
+    // Body-frame components
+    const cos = Math.cos(pose.yaw);
+    const sin = Math.sin(pose.yaw);
+    const fwd  =  cos * dx + sin * dy;
+    const left = -sin * dx + cos * dy;
+    const headingErr = Math.atan2(left, fwd);
+    const KL = 0.4; // m/s per m
+    const KA = 1.0; // rad/s per rad
+    const linearX  = Math.max(-0.3, Math.min(0.3, fwd  * KL));
+    const angularZ = Math.max(-1.2, Math.min(1.2, headingErr * KA));
+    try {
+      await invoke("gateway_send", { line: JSON.stringify({ op: "cmd_vel", linear_x: linearX, angular_z: angularZ }) });
+    } catch (e) { setLastError(String(e)); }
+  }, [robotPoseRef, baseTarget]);
+
+  /** Start/stop automatic base-target following at 5 Hz. */
+  const toggleAutoDrive = useCallback(() => {
+    if (autoDriveRef.current !== null) {
+      clearInterval(autoDriveRef.current);
+      autoDriveRef.current = null;
+      void invoke("gateway_send", { line: JSON.stringify({ op: "cmd_vel", linear_x: 0, angular_z: 0 }) }).catch(() => {});
+    } else {
+      autoDriveRef.current = setInterval(() => { void sendBaseTargetCmdVel(); }, 200);
+    }
+  }, [sendBaseTargetCmdVel]);
+
+  /** Called from 3D viewer drag; updates x/y/z only, keeps orientation. */
+  const handleEEDrag = useCallback((x: number, y: number, z: number) => {
+    setEeTarget((prev) => ({ ...prev, x, y, z }));
+  }, []);
+
+  /**
+   * Trajectory-follow effect: fires whenever eeTarget changes while Sync is on.
+   * Debounced 80 ms so rapid drag/slider moves coalesce into one send per settle.
+   */
+  useEffect(() => {
+    if (!eeSync || !connected || !selfActiveArm) return;
+    if (eeAutoSendTimerRef.current) clearTimeout(eeAutoSendTimerRef.current);
+    eeAutoSendTimerRef.current = setTimeout(() => {
+      void sendArmCartesian(
+        eeTarget.x, eeTarget.y, eeTarget.z,
+        EE_FIXED_ROLL, EE_FIXED_PITCH, EE_FIXED_YAW,
+      );
+    }, 80);
+    return () => {
+      if (eeAutoSendTimerRef.current) clearTimeout(eeAutoSendTimerRef.current);
+    };
+  }, [eeTarget, eeSync, connected, selfActiveArm, sendArmCartesian]);
 
   useEffect(() => {
     if (!connected) return;
@@ -668,15 +1328,12 @@ export default function App() {
             }
           }
           if (parsed.channel === "map" && parsed.msg && typeof parsed.msg === "object") {
+            const mapMsg = parsed.msg as Record<string, unknown>;
+            lastMapMsgRef.current = mapMsg;
             const canvas = mapCanvasRef.current;
             if (canvas) {
-              const err = drawOccupancyGrid(
-                canvas,
-                parsed.msg as Record<string, unknown>,
-              );
-              const info = (parsed.msg as Record<string, unknown>).info as
-                | Record<string, unknown>
-                | undefined;
+              const err = drawOccupancyGrid(canvas, mapMsg);
+              const info = mapMsg.info as Record<string, unknown> | undefined;
               const w = info ? Number(info.width) : 0;
               const h = info ? Number(info.height) : 0;
               if (err) {
@@ -684,6 +1341,58 @@ export default function App() {
               } else {
                 setMapStatus(`${parsed.topic}: ${w}×${h} cells`);
               }
+              if (info) {
+                if (robotPoseRef.current) {
+                  drawRobotMarker(canvas, info, robotPoseRef.current.worldX, robotPoseRef.current.worldY, robotPoseRef.current.yaw);
+                }
+                drawNavOverlay(canvas, info, navPathRef.current, navTargetRef.current);
+              }
+            }
+          }
+          if (parsed.channel === "pose" && parsed.msg && typeof parsed.msg === "object") {
+            const poseMsg = parsed.msg as Record<string, unknown>;
+            // PoseWithCovarianceStamped: msg.pose.pose.{position,orientation}
+            const posePose = (poseMsg.pose as Record<string, unknown> | undefined)?.pose as Record<string, unknown> | undefined;
+            const position = posePose?.position as Record<string, unknown> | undefined;
+            const orientation = posePose?.orientation as Record<string, unknown> | undefined;
+            if (position && orientation) {
+              const worldX = Number(position.x ?? 0);
+              const worldY = Number(position.y ?? 0);
+              const yaw = quatToYaw(
+                Number(orientation.x ?? 0),
+                Number(orientation.y ?? 0),
+                Number(orientation.z ?? 0),
+                Number(orientation.w ?? 1),
+              );
+              robotPoseRef.current = { worldX, worldY, yaw };
+              setRobotPoseDisplay(
+                `x:${worldX.toFixed(2)} y:${worldY.toFixed(2)} yaw:${((yaw * 180) / Math.PI).toFixed(1)}°`,
+              );
+              // Redraw the marker on top of the existing map
+              const canvas = mapCanvasRef.current;
+              const mapInfo = lastMapMsgRef.current?.info as Record<string, unknown> | undefined;
+              if (canvas && mapInfo) {
+                drawRobotMarker(canvas, mapInfo, worldX, worldY, yaw);
+                drawNavOverlay(canvas, mapInfo, navPathRef.current, navTargetRef.current);
+              }
+            }
+          }
+          if (parsed.channel === "nav_path" && parsed.msg && typeof parsed.msg === "object") {
+            const pathMsg = parsed.msg as {
+              waypoints?: Array<{ x: number; y: number; speed?: number }>;
+              goal?: { x: number; y: number } | null;
+            };
+            navPathRef.current =
+              Array.isArray(pathMsg.waypoints) && pathMsg.waypoints.length > 0
+                ? pathMsg.waypoints
+                : null;
+            const canvas = mapCanvasRef.current;
+            const mapInfo = lastMapMsgRef.current?.info as Record<string, unknown> | undefined;
+            if (canvas && mapInfo) {
+              if (robotPoseRef.current) {
+                drawRobotMarker(canvas, mapInfo, robotPoseRef.current.worldX, robotPoseRef.current.worldY, robotPoseRef.current.yaw);
+              }
+              drawNavOverlay(canvas, mapInfo, navPathRef.current, navTargetRef.current);
             }
           }
           if (parsed.channel === "image" && parsed.msg && typeof parsed.msg === "object") {
@@ -691,12 +1400,16 @@ export default function App() {
             const m = parsed.msg as Record<string, unknown>;
             const fmt = String(m.format ?? "jpeg").replace("jpeg", "jpeg");
             const data = m.data;
+            // Revoke any previous pending blob for this topic (it will never be shown).
+            const prevPending = pendingCameraFrameRef.current[topic];
+            if (prevPending?.startsWith("blob:")) URL.revokeObjectURL(prevPending);
             revokeTopicBlob(topic);
             const src = bytesToImageSrc(data, fmt);
             if (src?.startsWith("blob:")) {
               cameraBlobUrlsRef.current[topic] = src;
             }
-            setCameraFeeds((prev) => ({ ...prev, [topic]: src ?? "" }));
+            // Buffer the latest frame; only the newest one per topic reaches the DOM.
+            pendingCameraFrameRef.current[topic] = src ?? "";
 
             const now = performance.now();
             const arr = cameraFrameTimesRef.current[topic] ?? [];
@@ -706,10 +1419,100 @@ export default function App() {
             if (arr.length >= 2) {
               const dtSec = (arr[arr.length - 1]! - arr[0]!) / 1000;
               if (dtSec > 0) {
-                const hz = (arr.length - 1) / dtSec;
-                setCameraHz((h) => ({ ...h, [topic]: hz }));
+                pendingCameraHzRef.current[topic] = (arr.length - 1) / dtSec;
               }
             }
+
+            // Schedule a single RAF flush that coalesces all frames that arrived
+            // between two screen paints into one React state update.
+            if (cameraRafRef.current === null) {
+              cameraRafRef.current = requestAnimationFrame(() => {
+                cameraRafRef.current = null;
+                const frames = { ...pendingCameraFrameRef.current };
+                const hzs = { ...pendingCameraHzRef.current };
+                pendingCameraFrameRef.current = {};
+                pendingCameraHzRef.current = {};
+                setCameraFeeds((prev) => ({ ...prev, ...frames }));
+                setCameraHz((h) => ({ ...h, ...hzs }));
+              });
+            }
+          }
+          if (parsed.channel === "audio") {
+            const audio = parseAudioTelemetryLine(payload);
+            if (audio) {
+              const now = performance.now();
+              const arr = audioChunkTimesRef.current;
+              arr.push(now);
+              if (arr.length > 80) arr.shift();
+              let hz: number | null = null;
+              if (arr.length >= 2) {
+                const dtSec = (arr[arr.length - 1]! - arr[0]!) / 1000;
+                if (dtSec > 0) hz = (arr.length - 1) / dtSec;
+              }
+              const level = pcm16MonoRms(audio.pcm);
+              setAudioIpc((prev) => ({
+                chunks: (prev?.chunks ?? 0) + 1,
+                hz,
+                sampleRate: audio.sampleRate,
+                level,
+              }));
+              if (playIpcOnSpeakerRef.current) {
+                ipcSpeakerRef.current ??= new IpcAudioSpeaker();
+                ipcSpeakerRef.current.enqueue(audio.pcm, audio.sampleRate);
+              }
+            }
+          }
+          if (parsed.channel === "brain_trace" && parsed.msg && typeof parsed.msg === "object") {
+            const m = parsed.msg as Record<string, unknown>;
+            const entry: BrainTraceEntry = {
+              ts: Date.now(),
+              agent: String(m.agent ?? "?"),
+              event: String(m.event ?? "?"),
+              elapsed_ms: typeof m.elapsed_ms === "number" ? m.elapsed_ms : null,
+              model: typeof m.model === "string" ? m.model : null,
+              detail: m.detail ?? null,
+            };
+            setBrainTraceLog((prev) => {
+              const next = [...prev, entry];
+              return next.length > brainTraceMaxEntries
+                ? next.slice(-brainTraceMaxEntries)
+                : next;
+            });
+          }
+          if (parsed.channel === "transcript" && parsed.msg && typeof parsed.msg === "object") {
+            const rawData = String((parsed.msg as Record<string, unknown>).data ?? "").trim();
+            // input_manager_node.py serialises transcripts as JSON: {"text":"…","sender":"user",…}
+            // Fall back to raw string if it isn't JSON or has no text field.
+            let text = rawData;
+            try {
+              const inner = JSON.parse(rawData) as Record<string, unknown>;
+              if (typeof inner.text === "string" && inner.text.trim()) {
+                text = inner.text.trim();
+              }
+            } catch { /* plain string — use as-is */ }
+            if (text) {
+              setTranscriptLog((prev) => {
+                const next = [...prev, { ts: Date.now(), text }];
+                return next.length > transcriptMaxEntries ? next.slice(-transcriptMaxEntries) : next;
+              });
+            }
+          }
+          if (parsed.channel === "nav_mode" && parsed.msg && typeof parsed.msg === "object") {
+            const mode = String((parsed.msg as Record<string, unknown>).data ?? "").trim();
+            if (mode) setNavMode(mode);
+          }
+          if (parsed.channel === "nav_maps" && parsed.msg && typeof parsed.msg === "object") {
+            const raw = String((parsed.msg as Record<string, unknown>).data ?? "");
+            try {
+              const obj = JSON.parse(raw) as { available_maps?: unknown };
+              if (Array.isArray(obj.available_maps)) {
+                setNavAvailableMaps(obj.available_maps.map(String));
+              }
+            } catch { /* ignore malformed */ }
+          }
+          if (parsed.channel === "nav_current_map" && parsed.msg && typeof parsed.msg === "object") {
+            const map = String((parsed.msg as Record<string, unknown>).data ?? "").trim();
+            setNavCurrentMap(map || null);
           }
         } catch {
           /* ignore parse errors for partial lines */
@@ -722,6 +1525,16 @@ export default function App() {
         clearAllCameras();
         setIpcMeta(null);
         setIpcPreview("—");
+        audioChunkTimesRef.current = [];
+        setAudioIpc(null);
+        playIpcOnSpeakerRef.current = false;
+        setPlayIpcOnSpeaker(false);
+        ipcSpeakerRef.current?.close();
+        ipcSpeakerRef.current = null;
+        setNavMode(null);
+        setNavAvailableMaps([]);
+        setNavCurrentMap(null);
+        setBrainTraceLog([]);
       });
       if (cancelled) {
         fnTel();
@@ -741,10 +1554,13 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      if (cameraRafRef.current !== null) cancelAnimationFrame(cameraRafRef.current);
       for (const t of Object.keys(cameraBlobUrlsRef.current)) {
         const u = cameraBlobUrlsRef.current[t];
         if (u?.startsWith("blob:")) URL.revokeObjectURL(u);
       }
+      ipcSpeakerRef.current?.close();
+      ipcSpeakerRef.current = null;
     };
   }, []);
 
@@ -756,6 +1572,12 @@ export default function App() {
       setIpcMsgCount(0);
       ipcHzWindowRef.current = 0;
       setIpcHz(0);
+      audioChunkTimesRef.current = [];
+      setAudioIpc(null);
+      playIpcOnSpeakerRef.current = false;
+      setPlayIpcOnSpeaker(false);
+      ipcSpeakerRef.current?.close();
+      ipcSpeakerRef.current = null;
       setIpcMeta(null);
       setIpcPreview("Waiting for first NDJSON line…");
     } catch (e) {
@@ -774,12 +1596,84 @@ export default function App() {
     clearAllCameras();
     setIpcMeta(null);
     setIpcPreview("—");
+    audioChunkTimesRef.current = [];
+    setAudioIpc(null);
+    playIpcOnSpeakerRef.current = false;
+    setPlayIpcOnSpeaker(false);
+    ipcSpeakerRef.current?.close();
+    ipcSpeakerRef.current = null;
   };
 
   const syncIpcAddrsFromGatewayCard = useCallback(() => {
     setAddr(rgIpcTel.trim() || readStoredIpcTelemetryAddr());
     setSkillsAddr(rgIpcSkills.trim() || readStoredIpcSkillsAddr());
   }, [rgIpcTel, rgIpcSkills]);
+
+  /** Click on the map canvas → compute world-frame target and send drive_to_target. */
+  const handleMapClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = mapCanvasRef.current;
+    const mapInfo = lastMapMsgRef.current?.info as Record<string, unknown> | undefined;
+    if (!canvas || !mapInfo) return;
+
+    // Account for CSS scaling: canvas.width may differ from getBoundingClientRect().width
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / (rect.width || 1);
+    const scaleY = canvas.height / (rect.height || 1);
+    const px = (e.clientX - rect.left) * scaleX;
+    const py = (e.clientY - rect.top) * scaleY;
+
+    const { worldX, worldY } = canvasToWorld(px, py, mapInfo);
+
+    navTargetRef.current = { worldX, worldY };
+    navPathRef.current = null; // clear stale path until new one arrives from gateway
+    setNavTargetDisplay(`→ (${worldX.toFixed(2)}, ${worldY.toFixed(2)})`);
+
+    void invoke("gateway_send", {
+      line: JSON.stringify({ op: "drive_to_target", x: worldX, y: worldY }),
+    });
+
+    // Immediately show the target ball while waiting for gateway to plan + respond
+    if (robotPoseRef.current) {
+      drawRobotMarker(canvas, mapInfo, robotPoseRef.current.worldX, robotPoseRef.current.worldY, robotPoseRef.current.yaw);
+    }
+    drawNavOverlay(canvas, mapInfo, null, navTargetRef.current);
+  }, []);
+
+  /** Cancel the active drive task and clear all nav overlays. */
+  const handleCancelDrive = useCallback(() => {
+    navTargetRef.current = null;
+    navPathRef.current = null;
+    setNavTargetDisplay(null);
+    void invoke("gateway_send", { line: JSON.stringify({ op: "cancel_drive" }) });
+
+    // Re-render map without overlays
+    const canvas = mapCanvasRef.current;
+    const mapMsg = lastMapMsgRef.current;
+    if (canvas && mapMsg) {
+      drawOccupancyGrid(canvas, mapMsg);
+      const mapInfo = mapMsg.info as Record<string, unknown> | undefined;
+      if (mapInfo && robotPoseRef.current) {
+        drawRobotMarker(canvas, mapInfo, robotPoseRef.current.worldX, robotPoseRef.current.worldY, robotPoseRef.current.yaw);
+      }
+    }
+  }, []);
+
+  /** Kidnap recovery: stop base, cancel nav, signal gateway to reset LiDAR / SLAM map state. */
+  const handleLidarMapReset = useCallback(() => {
+    navTargetRef.current = null;
+    navPathRef.current = null;
+    setNavTargetDisplay(null);
+    void invoke("gateway_send", { line: JSON.stringify({ op: "lidar_map_reset" }) });
+    const canvas = mapCanvasRef.current;
+    const mapMsg = lastMapMsgRef.current;
+    if (canvas && mapMsg) {
+      drawOccupancyGrid(canvas, mapMsg);
+      const mapInfo = mapMsg.info as Record<string, unknown> | undefined;
+      if (mapInfo && robotPoseRef.current) {
+        drawRobotMarker(canvas, mapInfo, robotPoseRef.current.worldX, robotPoseRef.current.worldY, robotPoseRef.current.yaw);
+      }
+    }
+  }, []);
 
   const skillsInvoke = useCallback(
     async (line: string) => {
@@ -810,6 +1704,35 @@ export default function App() {
       setSkillsCatalog(null);
     }
   }, [skillsInvoke]);
+
+  /** Call a ROS2 service via the skills IPC passthrough and update navSvcReply. */
+  const callNavService = useCallback(
+    async (service: string, srvType: string, args?: Record<string, unknown>) => {
+      if (navSvcBusy) return;
+      setNavSvcBusy(true);
+      setNavSvcReply(null);
+      const line = JSON.stringify({
+        op: "call_service",
+        id: `nav-${Date.now()}`,
+        service,
+        type: srvType,
+        args: args ?? {},
+      });
+      try {
+        const raw = await invoke<string>("skills_invoke", { addr: skillsAddr, line });
+        let parsed: { success?: boolean; ok?: boolean; message?: string; error?: string };
+        try { parsed = JSON.parse(raw) as typeof parsed; } catch { parsed = {}; }
+        const ok = parsed.success ?? parsed.ok ?? false;
+        const message = parsed.message ?? parsed.error ?? (ok ? "OK" : "Failed");
+        setNavSvcReply({ ok: Boolean(ok), message: String(message) });
+      } catch (e) {
+        setNavSvcReply({ ok: false, message: String(e) });
+      } finally {
+        setNavSvcBusy(false);
+      }
+    },
+    [navSvcBusy, skillsAddr],
+  );
 
   const runArmUtils = useCallback(
     async (command: "torque_on" | "torque_off" | "reboot_arm") => {
@@ -905,6 +1828,43 @@ export default function App() {
     [skillsAddr],
   );
 
+  const callEStop = useCallback(async () => {
+    if (estopBusy) return;
+    setEstopBusy(true);
+    setEstopErrHint(null);
+    if (estopResultTimerRef.current) clearTimeout(estopResultTimerRef.current);
+    const line = JSON.stringify({
+      op: "estop",
+      id: `estop-${Date.now()}`,
+    });
+    try {
+      const raw = await invoke<string>("skills_invoke", { addr: skillsAddr, line });
+      let parsed: { ok?: boolean; error?: string };
+      try {
+        parsed = JSON.parse(raw) as { ok?: boolean; error?: string };
+      } catch {
+        setEstopResult("err");
+        setEstopErrHint("bad response");
+        return;
+      }
+      if (parsed.ok === true) {
+        setEstopResult("ok");
+      } else {
+        setEstopResult("err");
+        setEstopErrHint(parsed.error?.trim() || "gateway refused");
+      }
+    } catch (e) {
+      setEstopResult("err");
+      setEstopErrHint(String(e));
+    } finally {
+      setEstopBusy(false);
+      estopResultTimerRef.current = setTimeout(() => {
+        setEstopResult(null);
+        setEstopErrHint(null);
+      }, 2500);
+    }
+  }, [estopBusy, skillsAddr]);
+
   const refreshTeleopDevices = useCallback(async () => {
     try {
       const list = await invoke<string[]>("teleop_list_devices");
@@ -956,6 +1916,12 @@ export default function App() {
       setRgRunning(g.running);
     } catch {
       setRgRunning(false);
+    }
+    try {
+      const p = await invoke<{ running: boolean }>("robot_planner_status");
+      setRpRunning(p.running);
+    } catch {
+      setRpRunning(false);
     }
     try {
       const b = await invoke<{ running: boolean }>("brain_rot_status");
@@ -1019,6 +1985,8 @@ export default function App() {
         robotWsUrl: effectiveRobotWsUrl.trim() || null,
         ipcTelemetry: rgIpcTel.trim() || null,
         ipcSkills: rgIpcSkills.trim() || null,
+        ipcPlanner: rgIpcPlanner.trim() || null,
+        noPlanner: rgGatewayNoPlanner || null,
       });
       await pollServiceProcesses();
     } catch (e) {
@@ -1026,13 +1994,70 @@ export default function App() {
     } finally {
       setServicesBusy(false);
     }
-  }, [rgConfig, effectiveRobotWsUrl, rgIpcTel, rgIpcSkills, pollServiceProcesses]);
+  }, [
+    rgConfig,
+    effectiveRobotWsUrl,
+    rgIpcTel,
+    rgIpcSkills,
+    rgIpcPlanner,
+    rgGatewayNoPlanner,
+    pollServiceProcesses,
+  ]);
 
   const stopRobotGateway = useCallback(async () => {
     setLastError(null);
     setServicesBusy(true);
     try {
       await invoke("robot_gateway_stop");
+      await pollServiceProcesses();
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [pollServiceProcesses]);
+
+  const startRobotPlanner = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("robot_planner_start", {
+        ipcPlanner: rgIpcPlanner.trim() || null,
+      });
+      await pollServiceProcesses();
+    } catch (e) {
+      let msg = String(e);
+      try {
+        const d = await invoke<{
+          workspaceRoot: string;
+          debugBinary: string;
+          debugBinaryExists: boolean;
+          cargoPath: string;
+          cargoExists: boolean;
+          currentExe: string | null;
+          currentDir: string | null;
+        }>("robot_planner_diagnostics");
+        msg +=
+          "\n\nDiagnostics:\n" +
+          `  workspaceRoot: ${d.workspaceRoot}\n` +
+          `  debugBinary: ${d.debugBinary} (exists: ${d.debugBinaryExists})\n` +
+          `  cargo: ${d.cargoPath} (exists: ${d.cargoExists})\n` +
+          `  currentExe: ${d.currentExe ?? "—"}\n` +
+          `  currentDir: ${d.currentDir ?? "—"}`;
+      } catch {
+        /* ignore */
+      }
+      setLastError(msg);
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [rgIpcPlanner, pollServiceProcesses]);
+
+  const stopRobotPlanner = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("robot_planner_stop");
       await pollServiceProcesses();
     } catch (e) {
       setLastError(String(e));
@@ -1133,29 +2158,68 @@ export default function App() {
     }
   }, [pollTeleopStatus]);
 
+  /** Panel resize — listen globally so dragging outside the handle still works */
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const d = draggingRef.current;
+      if (d) {
+        const delta = e.clientX - d.startX;
+        if (d.side === "left") {
+          setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
+        } else {
+          setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
+        }
+      }
+    };
+    const onUp = () => {
+      draggingRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
+
   return (
-    <div className="app">
-      <header className="command-center__hero">
-        <div className="command-center__hero-text">
-          <p className="command-center__eyebrow">Local stack</p>
-          <h1 className="command-center__title">Conductor</h1>
-          <p className="command-center__subtitle">
-            Launch binaries from the repo <code className="app__code">target/</code>, then connect this UI to
-            telemetry IPC. Works when Conductor is run from the workspace (dev) or a build that preserves repo
-            paths.
-          </p>
+    <div className="app-shell">
+      {/* ─── Slim top header ─── */}
+      <header className="app-header">
+        <div className="app-header__brand">
+          <span className="app-header__eyebrow">Local stack</span>
+          <h1 className="app-header__title">Conductor</h1>
         </div>
         {workspaceRoot ? (
-          <div className="command-center__repo" title={workspaceRoot}>
-            <span className="command-center__repo-label">Workspace</span>
-            <code className="command-center__repo-path">{workspaceRoot}</code>
-          </div>
+          <code className="app-header__repo" title={workspaceRoot}>{workspaceRoot}</code>
         ) : null}
+        <div className="app-header__pills">
+          <span className={`pill pill--${connected ? "ok" : "bad"}`}>
+            {connected ? "Live" : "Disconnected"}
+          </span>
+          {rgRunning && <span className="pill pill--ok">Gateway</span>}
+          {rpRunning && <span className="pill pill--ok">Planner</span>}
+          {brRunning && <span className="pill pill--ok">Brain-rot</span>}
+        </div>
       </header>
 
-      <section className="command-center" aria-label="Services and connection">
-        <div className="command-center__grid">
-          <article className={`cc-card cc-card--gateway ${rgRunning ? "cc-card--live" : ""}`}>
+      <div className="app-body">
+
+      {/* ═══════════════════════════════════════════════════════════
+           LEFT PANEL — connection interfaces
+          ═══════════════════════════════════════════════════════════ */}
+      <aside className={`col-left${leftCollapsed ? " col-left--collapsed" : ""}`} style={leftCollapsed ? {} : { width: leftWidth, minWidth: leftWidth, maxWidth: leftWidth }}>
+
+        {/* Services */}
+        <div className="side-section">
+          <h3 className="side-section__title">Services</h3>
+          <div className="cc-stack">
+
+          <article
+            className={`cc-card cc-card--gateway ${rgRunning ? "cc-card--live" : ""} ${
+              rgRunning && !leftSvcDetailsOpen.gateway ? "cc-card--details-collapsed" : ""
+            }`}
+          >
             <div className="cc-card__top">
               <span className="cc-card__icon" aria-hidden>
                 ◈
@@ -1172,6 +2236,21 @@ export default function App() {
               </span>
               <span className="cc-card__hint" style={{ fontSize: "0.7rem" }}>cargo run -p robot-gateway</span>
             </div>
+            {rgRunning ? (
+              <button
+                type="button"
+                className="cc-card__details-toggle"
+                onClick={() =>
+                  setLeftSvcDetailsOpen((s) => ({ ...s, gateway: !s.gateway }))
+                }
+                aria-expanded={leftSvcDetailsOpen.gateway}
+              >
+                <span aria-hidden>{leftSvcDetailsOpen.gateway ? "▼" : "▶"}</span>
+                {leftSvcDetailsOpen.gateway ? "Hide details" : "Show details"}
+              </button>
+            ) : null}
+            {(!rgRunning || leftSvcDetailsOpen.gateway) && (
+            <>
             <label className="cc-field">
               <span>Config path</span>
               <input
@@ -1247,8 +2326,40 @@ export default function App() {
                 />
               </label>
             </div>
+            <label className="cc-field" style={{ flexDirection: "row", alignItems: "center", gap: "0.5rem" }}>
+              <input
+                type="checkbox"
+                checked={rgGatewayNoPlanner}
+                onChange={(e) => setRgGatewayNoPlanner(e.target.checked)}
+                disabled={servicesBusy || rgRunning}
+              />
+              <span style={{ flex: 1 }}>
+                Disable planner IPC on gateway — frees the bind below for standalone robot-planner
+              </span>
+            </label>
+            <label className="cc-field">
+              <span>
+                Planner IPC bind{" "}
+                {rgGatewayNoPlanner
+                  ? "(standalone process; gateway does not listen here)"
+                  : "(FK/IK + nav on gateway)"}
+              </span>
+              <input
+                type="text"
+                value={rgIpcPlanner}
+                onChange={(e) => setRgIpcPlanner(e.target.value)}
+                spellCheck={false}
+                disabled={servicesBusy}
+              />
+            </label>
+            </>
+            )}
             <div className="cc-card__actions">
-              <button type="button" disabled={servicesBusy || rgRunning} onClick={() => void startRobotGateway()}>
+              <button
+                type="button"
+                disabled={servicesBusy || rgRunning || (rpRunning && !rgGatewayNoPlanner)}
+                onClick={() => void startRobotGateway()}
+              >
                 Start
               </button>
               <button
@@ -1262,7 +2373,161 @@ export default function App() {
             </div>
           </article>
 
-          <article className={`cc-card cc-card--brain ${brRunning ? "cc-card--live" : ""}`}>
+          <article
+            className={`cc-card cc-card--planner ${rpRunning ? "cc-card--live" : ""} ${
+              rpRunning && !leftSvcDetailsOpen.planner ? "cc-card--details-collapsed" : ""
+            }`}
+          >
+            <div className="cc-card__top">
+              <span className="cc-card__icon" aria-hidden>
+                ◇
+              </span>
+              <div>
+                <h2 className="cc-card__title">robot-planner</h2>
+                <p className="cc-card__desc">
+                  Standalone FK/IK TCP (no ROS). With gateway running, enable “Disable planner IPC” on the gateway card or stop gateway.
+                </p>
+              </div>
+              <span className={`cc-pulse ${rpRunning ? "cc-pulse--on" : ""}`} title={rpRunning ? "Running" : "Stopped"} />
+            </div>
+            <div className="cc-card__status">
+              <span className={`pill pill--${rpRunning ? "ok" : "bad"}`}>
+                {rpRunning ? "Running" : "Stopped"}
+              </span>
+              <span className="cc-card__hint" style={{ fontSize: "0.7rem" }}>
+                target/debug|release/robot-planner, else cargo
+              </span>
+            </div>
+            {rpRunning ? (
+              <button
+                type="button"
+                className="cc-card__details-toggle"
+                onClick={() =>
+                  setLeftSvcDetailsOpen((s) => ({ ...s, planner: !s.planner }))
+                }
+                aria-expanded={leftSvcDetailsOpen.planner}
+              >
+                <span aria-hidden>{leftSvcDetailsOpen.planner ? "▼" : "▶"}</span>
+                {leftSvcDetailsOpen.planner ? "Hide details" : "Show details"}
+              </button>
+            ) : null}
+            {(!rpRunning || leftSvcDetailsOpen.planner) && (
+            <p className="cc-card__hint">
+              Uses the <strong>Planner IPC bind</strong> field on the gateway card. The app locates the repo by walking from your process working directory (run <code className="app__code">npm run tauri dev</code> from <code className="app__code">conductor-ui/</code>). If Start still fails, set env{" "}
+              <code className="app__code">NVIR_REPO_ROOT</code> to the <code className="app__code">not-very-intuitive-robot</code> path, then build:{" "}
+              <code className="app__code">cargo build -p robot-planner</code>. For <code className="app__code">drive_to</code>, use{" "}
+              <code className="app__code">robot-gateway</code>.
+            </p>
+            )}
+            <div className="cc-card__actions">
+              <button
+                type="button"
+                disabled={servicesBusy || rpRunning || (rgRunning && !rgGatewayNoPlanner)}
+                title={
+                  rgRunning && !rgGatewayNoPlanner
+                    ? "Gateway already serves planner IPC on this port, or enable “Disable planner IPC” on the gateway card."
+                    : undefined
+                }
+                onClick={() => void startRobotPlanner()}
+              >
+                Start
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={servicesBusy || !rpRunning}
+                onClick={() => void stopRobotPlanner()}
+              >
+                Stop
+              </button>
+            </div>
+          </article>
+
+          <article
+            className={`cc-card cc-card--client ${connected ? "cc-card--live" : ""} ${
+              connected && !leftSvcDetailsOpen.client ? "cc-card--details-collapsed" : ""
+            }`}
+          >
+            <div className="cc-card__top">
+              <span className="cc-card__icon cc-card__icon--client" aria-hidden>
+                ⎘
+              </span>
+              <div>
+                <h2 className="cc-card__title">Conductor client</h2>
+                <p className="cc-card__desc">TCP client to gateway telemetry stream</p>
+              </div>
+              <span className={`cc-pulse ${connected ? "cc-pulse--on" : ""}`} title={connected ? "Live" : "Idle"} />
+            </div>
+            <div className="cc-card__status">
+              <span className={`pill pill--${connected ? "ok" : "bad"}`}>
+                {connected ? "Streaming" : "Disconnected"}
+              </span>
+            </div>
+            {connected ? (
+              <button
+                type="button"
+                className="cc-card__details-toggle"
+                onClick={() =>
+                  setLeftSvcDetailsOpen((s) => ({ ...s, client: !s.client }))
+                }
+                aria-expanded={leftSvcDetailsOpen.client}
+              >
+                <span aria-hidden>{leftSvcDetailsOpen.client ? "▼" : "▶"}</span>
+                {leftSvcDetailsOpen.client ? "Hide details" : "Show details"}
+              </button>
+            ) : null}
+            {(!connected || leftSvcDetailsOpen.client) && (
+            <>
+            <label className="cc-field">
+              <span>Gateway IPC (host:port)</span>
+              <input
+                type="text"
+                value={addr}
+                onChange={(e) => setAddr(e.target.value)}
+                disabled={connected}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <p className="cc-card__hint">
+              Start <code className="app__code">robot-gateway</code> first, then connect here. Use{" "}
+              <strong>Match gateway binds</strong> to copy telemetry + skills ports from the robot-gateway
+              card (left).
+            </p>
+            </>
+            )}
+            <div className="cc-card__actions cc-card__actions--split">
+              {!connected ? (
+                <button type="button" onClick={() => void connect()}>
+                  Connect
+                </button>
+              ) : (
+                <button type="button" className="secondary" onClick={() => void disconnect()}>
+                  Disconnect
+                </button>
+              )}
+              <button
+                type="button"
+                className="secondary"
+                disabled={connected}
+                title="Set telemetry + skills addresses from robot-gateway IPC fields"
+                onClick={() => syncIpcAddrsFromGatewayCard()}
+              >
+                Match gateway binds
+              </button>
+            </div>
+            {lastError && (
+              <p className="cc-card__error" title={lastError}>
+                {lastError.length > 200 ? `${lastError.slice(0, 200)}…` : lastError}
+              </p>
+            )}
+          </article>
+          
+          <article
+            className={`cc-card cc-card--brain ${brRunning ? "cc-card--live" : ""} ${
+              brRunning && !leftSvcDetailsOpen.brain ? "cc-card--details-collapsed" : ""
+            }`}
+          >
             <div className="cc-card__top">
               <span className="cc-card__icon cc-card__icon--brain" aria-hidden>
                 ✦
@@ -1279,6 +2544,21 @@ export default function App() {
               </span>
               <span className="cc-card__hint" style={{ fontSize: "0.7rem" }}>cargo run -p brain-rot</span>
             </div>
+            {brRunning ? (
+              <button
+                type="button"
+                className="cc-card__details-toggle"
+                onClick={() =>
+                  setLeftSvcDetailsOpen((s) => ({ ...s, brain: !s.brain }))
+                }
+                aria-expanded={leftSvcDetailsOpen.brain}
+              >
+                <span aria-hidden>{leftSvcDetailsOpen.brain ? "▼" : "▶"}</span>
+                {leftSvcDetailsOpen.brain ? "Hide details" : "Show details"}
+              </button>
+            ) : null}
+            {(!brRunning || leftSvcDetailsOpen.brain) && (
+            <>
             <label className="cc-field">
               <span>Telemetry IPC (must match gateway)</span>
               <input
@@ -1306,6 +2586,8 @@ export default function App() {
                 disabled={servicesBusy}
               />
             </label>
+            </>
+            )}
             <div className="cc-card__actions">
               <button type="button" disabled={servicesBusy || brRunning} onClick={() => void startBrainRot()}>
                 Start
@@ -1321,81 +2603,165 @@ export default function App() {
             </div>
           </article>
 
-          <article className={`cc-card cc-card--client ${connected ? "cc-card--live" : ""}`}>
-            <div className="cc-card__top">
-              <span className="cc-card__icon cc-card__icon--client" aria-hidden>
-                ⎘
+          </div>{/* end cc-stack */}
+        </div>{/* end Services side-section */}
+
+        {/* Telemetry IPC stream */}
+        <div className="side-section">
+          <div className="side-section__row">
+            <h3 className="side-section__title">Telemetry stream</h3>
+            <div className="ipc-telemetry__stats" aria-live="polite">
+              <span className="ipc-telemetry__stat">
+                <span className="ipc-telemetry__stat-label">Msgs</span>
+                <span className="ipc-telemetry__stat-value">{ipcMsgCount}</span>
               </span>
-              <div>
-                <h2 className="cc-card__title">Conductor client</h2>
-                <p className="cc-card__desc">TCP client to gateway telemetry stream</p>
-              </div>
-              <span className={`cc-pulse ${connected ? "cc-pulse--on" : ""}`} title={connected ? "Live" : "Idle"} />
-            </div>
-            <div className="cc-card__status">
-              <span className={`pill pill--${connected ? "ok" : "bad"}`}>
-                {connected ? "Streaming" : "Disconnected"}
+              <span className="ipc-telemetry__stat">
+                <span className="ipc-telemetry__stat-label">~Hz</span>
+                <span className="ipc-telemetry__stat-value">{connected ? ipcHz : "—"}</span>
               </span>
             </div>
-            <label className="cc-field">
-              <span>Gateway IPC (host:port)</span>
-              <input
-                type="text"
-                value={addr}
-                onChange={(e) => setAddr(e.target.value)}
-                disabled={connected}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <p className="cc-card__hint">
-              Start <code className="app__code">robot-gateway</code> first, then connect here. Use{" "}
-              <strong>Match gateway binds</strong> to copy telemetry + skills ports from the robot-gateway
-              card (left).
+          </div>
+          {ipcMeta ? (
+            <dl className="ipc-telemetry__meta">
+              <div><dt>Channel</dt><dd>{ipcMeta.channel}</dd></div>
+              <div><dt>Topic</dt><dd title={ipcMeta.topic}>{ipcMeta.topic}</dd></div>
+            </dl>
+          ) : (
+            <p className="ipc-telemetry__meta ipc-telemetry__meta--empty">
+              {connected ? "No parsed frame yet." : "Connect to see channel / topic."}
             </p>
-            <div className="cc-card__actions cc-card__actions--split">
-              {!connected ? (
-                <button type="button" onClick={() => void connect()}>
-                  Connect
-                </button>
-              ) : (
-                <button type="button" className="secondary" onClick={() => void disconnect()}>
-                  Disconnect
-                </button>
-              )}
+          )}
+          <pre className="telemetry-preview telemetry-preview--ipc" tabIndex={0}>{ipcPreview}</pre>
+          <div className="ipc-audio" aria-live="polite">
+            <h4 className="ipc-audio__title">Mic stream (IPC)</h4>
+            <p className="mono ipc-audio__hint">
+              Raw PCM from <code>robot-gateway</code> when innate-os sends <code>audio_chunk</code> (same feed as{" "}
+              <code>brain-rot</code>). Not your laptop microphone.
+            </p>
+            <div className="ipc-audio__actions">
               <button
                 type="button"
-                className="secondary"
-                disabled={connected}
-                title="Set telemetry + skills addresses from robot-gateway IPC fields"
-                onClick={() => syncIpcAddrsFromGatewayCard()}
+                className={playIpcOnSpeaker ? "" : "secondary"}
+                disabled={!connected}
+                aria-pressed={playIpcOnSpeaker}
+                title="Route incoming IPC mic chunks to this machine’s default audio output (Web Audio API)"
+                onClick={async () => {
+                  const next = !playIpcOnSpeakerRef.current;
+                  playIpcOnSpeakerRef.current = next;
+                  setPlayIpcOnSpeaker(next);
+                  if (next) {
+                    ipcSpeakerRef.current ??= new IpcAudioSpeaker();
+                    await ipcSpeakerRef.current.resume();
+                  } else {
+                    ipcSpeakerRef.current?.stop();
+                  }
+                }}
               >
-                Match gateway binds
+                {playIpcOnSpeaker ? "Stop speaker" : "Play on this speaker"}
               </button>
             </div>
-            {lastError && (
-              <p className="cc-card__error" title={lastError}>
-                {lastError.length > 200 ? `${lastError.slice(0, 200)}…` : lastError}
-              </p>
+            {!connected ? (
+              <p className="ipc-audio__empty">Connect to telemetry to monitor.</p>
+            ) : !audioIpc ? (
+              <p className="ipc-audio__empty">No audio chunks yet — ensure mic input is running on the robot stack.</p>
+            ) : (
+              <dl className="ipc-audio__stats">
+                <div>
+                  <dt>Chunks</dt>
+                  <dd>{audioIpc.chunks}</dd>
+                </div>
+                <div>
+                  <dt>~Hz</dt>
+                  <dd>{audioIpc.hz != null ? audioIpc.hz.toFixed(1) : "—"}</dd>
+                </div>
+                <div>
+                  <dt>Sample rate</dt>
+                  <dd>{audioIpc.sampleRate} Hz</dd>
+                </div>
+                <div>
+                  <dt>Level (RMS)</dt>
+                  <dd>{(audioIpc.level * 100).toFixed(1)}%</dd>
+                </div>
+              </dl>
             )}
-          </article>
+          </div>
         </div>
 
-        <div className="command-center__logs">
-          <button
-            type="button"
-            className="command-center__logs-toggle"
-            onClick={() => setLogPanelOpen((o) => !o)}
-            aria-expanded={logPanelOpen}
-          >
-            <span className="command-center__logs-title">Live service logs</span>
-            <span className="command-center__logs-meta">
-              {serviceLogs.length} lines {logPanelOpen ? "▼" : "▶"}
-            </span>
-          </button>
-          {logPanelOpen ? (
-            <>
-              <div ref={logViewportRef} className="command-center__log-viewport" role="log">
+
+      </aside>{/* end col-left */}
+
+      {/* ── Left resize handle ── */}
+      <div
+        className="resize-handle"
+        onMouseDown={(e) => {
+          if (leftCollapsed) return;
+          e.preventDefault();
+          draggingRef.current = { side: "left", startX: e.clientX, startWidth: leftWidth };
+        }}
+        title={leftCollapsed ? "Click to expand left panel" : "Drag to resize"}
+      >
+        <button
+          type="button"
+          className="resize-handle__toggle"
+          onClick={() => {
+            if (leftCollapsed) {
+              setLeftCollapsed(false);
+            } else {
+              leftWidthBeforeCollapse.current = leftWidth;
+              setLeftCollapsed(true);
+            }
+          }}
+          title={leftCollapsed ? "Expand left panel" : "Collapse left panel"}
+        >
+          {leftCollapsed ? "▶" : "◀"}
+        </button>
+      </div>
+
+      {/* ═══════════════════════════════════════════════════════════
+           CENTER STAGE — 3D model, cameras, map, joint state
+          ═══════════════════════════════════════════════════════════ */}
+      <main className="col-center">
+
+        {/* ── Top log / timeline tabs ── */}
+        <div className={`center-logs ${logPanelOpen ? "center-logs--open" : ""}`}>
+          <div className="center-logs__tabs">
+            <button
+              type="button"
+              className={`center-logs__tab${logTab === "logs" ? " center-logs__tab--active" : ""}`}
+              onClick={() => {
+                if (logTab === "logs" && logPanelOpen) { setLogPanelOpen(false); return; }
+                setLogTab("logs"); setLogPanelOpen(true);
+              }}
+            >
+              <span className="center-logs__title">Service Logs</span>
+              <span className="center-logs__meta">{serviceLogs.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`center-logs__tab${logTab === "timeline" ? " center-logs__tab--active" : ""}`}
+              onClick={() => {
+                if (logTab === "timeline" && logPanelOpen) { setLogPanelOpen(false); return; }
+                setLogTab("timeline"); setLogPanelOpen(true);
+              }}
+            >
+              <span className="center-logs__title">AI Agent Timeline</span>
+              {brainTraceLog.length > 0 && (
+                <span className="center-logs__meta">{brainTraceLog.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="center-logs__collapse"
+              onClick={() => setLogPanelOpen(o => !o)}
+              title={logPanelOpen ? "Collapse" : "Expand"}
+            >
+              {logPanelOpen ? "▼" : "▶"}
+            </button>
+          </div>
+
+          {logPanelOpen && logTab === "logs" && (
+            <div className="center-logs__body">
+              <div ref={logViewportRef} className="center-logs__viewport" role="log">
                 {serviceLogs.length === 0 ? (
                   <p className="command-center__log-empty">Start a service to stream stdout/stderr here.</p>
                 ) : (
@@ -1408,20 +2774,406 @@ export default function App() {
                   ))
                 )}
               </div>
-              <div className="command-center__log-actions">
-                <button type="button" className="secondary" onClick={() => setServiceLogs([])}>
-                  Clear
-                </button>
+              <div className="center-logs__actions">
+                <button type="button" className="secondary" onClick={() => setServiceLogs([])}>Clear</button>
               </div>
-            </>
-          ) : null}
-        </div>
-      </section>
+            </div>
+          )}
 
-      <div className="panel panel-wide arm-ipc" style={{ marginBottom: "1rem" }}>
-        <div className="arm-ipc__head">
+          {logPanelOpen && logTab === "timeline" && (
+            <div className="center-logs__body center-logs__body--timeline">
+              {brainTraceLog.length === 0 ? (
+                <p className="brain-trace__empty" style={{ padding: "0.5rem 0.85rem" }}>
+                  {connected
+                    ? "No trace events yet — start brain-rot to see AI model stages."
+                    : "Connect to telemetry to monitor."}
+                </p>
+              ) : (
+                <div className="center-logs__tl-inner">
+                  {/* stats */}
+                  <div className="at-stats">
+                    {(["arm", "nav", "voice"] as const).map(agent => {
+                      const s = agentStats[agent];
+                      const fmt = (ms: number | null) =>
+                        ms == null ? "—" : ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(2)}s`;
+                      return (
+                        <div key={agent} className="at-stats__card" data-agent={agent}>
+                          <span className="at-stats__agent">{agent}</span>
+                          <div className="at-stats__rows">
+                            {([["n", String(s.count || "—"), ""], ["last", fmt(s.last), ""], ["avg", fmt(s.avg), ""], ["p50", fmt(s.p50), ""], ["min", fmt(s.min), "at-stats__v--fast"], ["max", fmt(s.max), "at-stats__v--slow"]] as [string, string, string][]).map(([k, v, cls]) => (
+                              <div key={k} className="at-stats__row">
+                                <span className="at-stats__k">{k}</span>
+                                <span className={`at-stats__v${cls ? ` ${cls}` : ""}`}>{v}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {/* gantt */}
+                  {timelineData && (
+                    <div className="tl-gantt">
+                      {timelineData.lanes.map(lane => {
+                        const span = Math.max(timelineData.maxTs - timelineData.minTs, 1);
+                        return (
+                          <div key={lane.agent} className="tl-gantt__lane">
+                            <span className="tl-gantt__label" data-agent={lane.agent}>{lane.agent}</span>
+                            <div className="tl-gantt__track">
+                              {lane.cycles.map((c, ci) => {
+                                const left = ((c.startTs - timelineData.minTs) / span) * 100;
+                                const width = Math.max(((c.endTs - c.startTs) / span) * 100, 0.4);
+                                const isErr = c.event.includes("error");
+                                const label = c.elapsedMs != null
+                                  ? c.elapsedMs < 1000 ? `${c.elapsedMs.toFixed(0)}ms` : `${(c.elapsedMs / 1000).toFixed(2)}s`
+                                  : c.event;
+                                return (
+                                  <div
+                                    key={ci}
+                                    className={`tl-gantt__block${c.inProgress ? " tl-gantt__block--live" : ""}${isErr ? " tl-gantt__block--err" : ""}`}
+                                    data-agent={lane.agent}
+                                    style={{ left: `${left}%`, width: `${width}%` }}
+                                    title={`${lane.agent} · ${c.event}${c.model ? ` · ${c.model}` : ""}${c.elapsedMs != null ? ` · ${label}` : ""}`}
+                                  >
+                                    {width > 6 && <span className="tl-gantt__block-label">{label}</span>}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                      <div className="tl-gantt__axis">
+                        {[0, 25, 50, 75, 100].map(pct => {
+                          const ts = timelineData.minTs + (pct / 100) * (timelineData.maxTs - timelineData.minTs);
+                          const ago = (timelineData.maxTs - ts) / 1000;
+                          return (
+                            <span key={pct} className="tl-gantt__tick" style={{ left: `${pct}%` }}>
+                              {ago < 1 ? "now" : `${ago.toFixed(0)}s`}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {/* event log */}
+                  <div className="brain-trace__scroll center-logs__tl-scroll">
+                    {brainTraceLog.slice().reverse().map((e, i) => {
+                      const isErr = e.event.includes("error");
+                      const isStart = e.event === "cycle_start";
+                      const isResponse = e.event === "response" || e.event === "parsed";
+                      const cls = ["brain-trace__row", isErr && "brain-trace__row--err", isStart && "brain-trace__row--start", isResponse && "brain-trace__row--done"].filter(Boolean).join(" ");
+                      const elapsed = e.elapsed_ms != null ? (e.elapsed_ms < 1000 ? `${e.elapsed_ms.toFixed(0)} ms` : `${(e.elapsed_ms / 1000).toFixed(2)} s`) : "";
+                      const detailStr = e.detail != null ? (typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail)) : "";
+                      return (
+                        <div key={brainTraceLog.length - i} className={cls}>
+                          <span className="brain-trace__agent" data-agent={e.agent}>{e.agent}</span>
+                          <span className="brain-trace__event">{e.event}</span>
+                          {elapsed && <span className="brain-trace__elapsed">{elapsed}</span>}
+                          {e.model && <span className="brain-trace__model">{e.model}</span>}
+                          {detailStr && (
+                            <span className="brain-trace__detail" title={detailStr.length > 120 ? detailStr : undefined}>
+                              {detailStr.length > 80 ? `${detailStr.slice(0, 80)}…` : detailStr}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="center-logs__actions">
+                    <button type="button" className="secondary" onClick={() => setBrainTraceLog([])}>Clear</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="center-3d">
+          <div className="center-3d__bar">
+            <span className="stage-label">Robot</span>
+            <span className="stage-hint mono">
+              <code>maurice.urdf</code> · pose from joint telemetry
+            </span>
+          </div>
+          <div className="center-3d__viewer">
+            <MauriceRobotViewer
+              jointLiveRef={jointLiveRef}
+              eeTarget={eeTarget}
+              onEEDrag={handleEEDrag}
+              mapMsgRef={lastMapMsgRef}
+              robotPoseRef={robotPoseRef}
+              baseTarget={(() => {
+                if (!baseTarget || !robotPoseRef.current) return null;
+                const { worldX: bx, worldY: by, yaw } = robotPoseRef.current;
+                const dx = baseTarget.worldX - bx;
+                const dy = baseTarget.worldY - by;
+                const cos = Math.cos(yaw);
+                const sin = Math.sin(yaw);
+                return { fwd: cos * dx + sin * dy, left: -sin * dx + cos * dy };
+              })()}
+              onBaseDrag={(fwd, left) => {
+                const pose = robotPoseRef.current;
+                if (!pose) { setBaseTarget({ worldX: fwd, worldY: left }); return; }
+                const cos = Math.cos(pose.yaw);
+                const sin = Math.sin(pose.yaw);
+                setBaseTarget({
+                  worldX: pose.worldX + cos * fwd - sin * left,
+                  worldY: pose.worldY + sin * fwd + cos * left,
+                });
+              }}
+              navPathRef={navPathRef}
+            />
+
+            {/* ── Speech bubble from robot mic (transcript overlay) ── */}
+            {visibleTranscript && (
+              <div className="speech-bubble-overlay" key={visibleTranscript}>
+                <div className="speech-bubble">
+                  <span className="speech-bubble__icon">🎤</span>
+                  <span className="speech-bubble__text">{visibleTranscript}</span>
+                </div>
+              </div>
+            )}
+
+            {/* ── E-STOP overlay (top-right) ── */}
+            <div className="estop-overlay">
+              <button
+                type="button"
+                className={`estop-btn${estopBusy ? " estop-btn--busy" : ""}${estopResult === "ok" ? " estop-btn--ok" : ""}${estopResult === "err" ? " estop-btn--err" : ""}`}
+                onClick={callEStop}
+                disabled={estopBusy}
+                title="Gateway estop: abort nav, disable IPC arm, zero cmd_vel, and fire /brain/estop (Trigger) when brain_client is running"
+              >
+                <span className="estop-btn__label">E-STOP</span>
+                {estopBusy && <span className="estop-btn__sub">sending…</span>}
+                {estopResult === "ok" && <span className="estop-btn__sub">sent ✓</span>}
+                {estopResult === "err" && (
+                  <span className="estop-btn__sub" title={estopErrHint ?? undefined}>
+                    {estopErrHint && estopErrHint.length > 48 ? `${estopErrHint.slice(0, 45)}…` : estopErrHint || "failed"}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* ── Speech Transcript overlay (below AI Timeline, top-left) ── */}
+            <div className={`agent-timeline-overlay agent-timeline-overlay--transcript ${transcriptOpen ? "agent-timeline-overlay--open" : ""}`}
+                 style={{ top: "auto", marginTop: "0.35rem" }}>
+              <button
+                type="button"
+                className="agent-timeline-overlay__toggle"
+                onClick={() => setTranscriptOpen((o) => !o)}
+                aria-expanded={transcriptOpen}
+              >
+                <span className="agent-timeline-overlay__title">🎤 Speech</span>
+                {transcriptLog.length > 0 && (
+                  <span className="agent-timeline-overlay__count">{transcriptLog.length}</span>
+                )}
+                <span className="agent-timeline-overlay__chevron">{transcriptOpen ? "▲" : "▼"}</span>
+              </button>
+              {transcriptOpen && (
+                <div className="agent-timeline-overlay__body">
+                  {transcriptLog.length === 0 ? (
+                    <p className="brain-trace__empty" style={{ padding: "0.4rem 0.55rem" }}>
+                      {connected ? "No transcripts yet — speak to the robot." : "Connect to telemetry to monitor."}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="brain-trace__scroll agent-timeline-overlay__scroll">
+                        {transcriptLog
+                          .slice()
+                          .reverse()
+                          .map((e, i) => (
+                            <div key={transcriptLog.length - i} className="brain-trace__row brain-trace__row--done">
+                              <span className="brain-trace__agent" data-agent="user">user</span>
+                              <span className="brain-trace__event" style={{ flex: 1 }}>{e.text}</span>
+                              <span className="brain-trace__elapsed">
+                                {new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                      <div className="agent-timeline-overlay__actions">
+                        <button type="button" className="agent-timeline-overlay__clear" onClick={() => setTranscriptLog([])}>
+                          Clear
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* ── Joint state overlay (bottom-left) ── */}
+            <div className={`joint-overlay ${jointOverlayOpen ? "joint-overlay--open" : ""}`}>
+              <button
+                type="button"
+                className="joint-overlay__toggle"
+                onClick={() => setJointOverlayOpen((o) => !o)}
+                aria-expanded={jointOverlayOpen}
+              >
+                <span className="joint-overlay__title">Joints</span>
+                {jointLive && jointLive.position.length > 0 ? (
+                  <span className="joint-overlay__count">{jointLive.position.length}</span>
+                ) : (
+                  <span className="joint-overlay__count joint-overlay__count--none">—</span>
+                )}
+                <span className="joint-overlay__chevron">{jointOverlayOpen ? "▼" : "▲"}</span>
+              </button>
+              {jointOverlayOpen && (
+                <div className="joint-overlay__body">
+                  <table className="joint-overlay__table">
+                    <colgroup>
+                      <col className="joint-overlay__col--name" />
+                      <col className="joint-overlay__col--num" />
+                      <col className="joint-overlay__col--num" />
+                      <col className="joint-overlay__col--num" />
+                    </colgroup>
+                    <thead>
+                      <tr>
+                        <th className="joint-overlay__th joint-overlay__th--name">Joint</th>
+                        <th className="joint-overlay__th joint-overlay__th--num">Pos</th>
+                        <th className="joint-overlay__th joint-overlay__th--num">Vel</th>
+                        <th className="joint-overlay__th joint-overlay__th--num">Eff</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {jointLive && jointLive.position.length > 0 ? (
+                        jointLive.position.map((p, i) => (
+                          <tr key={i}>
+                            <td className="joint-overlay__name">{jointLive.names[i] ?? `j${i}`}</td>
+                            <td className="joint-overlay__val">{p.toFixed(3)}</td>
+                            <td className="joint-overlay__vel">
+                              {jointLive.velocity[i] !== undefined && jointLive.velocity[i] !== 0
+                                ? jointLive.velocity[i]!.toFixed(3)
+                                : <span className="joint-overlay__dim">—</span>}
+                            </td>
+                            <td className="joint-overlay__eff">
+                              {jointLive.effort[i] !== undefined && jointLive.effort[i] !== 0
+                                ? jointLive.effort[i]!.toFixed(2)
+                                : <span className="joint-overlay__dim">—</span>}
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={4} className="joint-overlay__empty-cell">No arm data</td>
+                        </tr>
+                      )}
+                      <tr className="joint-overlay__neck-row">
+                        <td className="joint-overlay__name">neck</td>
+                        <td className="joint-overlay__val">
+                          {neckAngleDeg}<span className="joint-overlay__unit">°</span>
+                        </td>
+                        <td className="joint-overlay__vel"><span className="joint-overlay__dim">—</span></td>
+                        <td className="joint-overlay__eff"><span className="joint-overlay__dim">—</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Cameras + Map row */}
+        <div className="center-visuals">
+          <div className="center-visuals__cameras">
+            <div className="center-visuals__bar">
+              <span className="stage-label">Cameras</span>
+              <span className="stage-hint mono">Hz = arrival rate</span>
+            </div>
+            <div className="camera-grid camera-grid--center">
+              {Object.keys(cameraFeeds).length === 0 ? (
+                <div className="camera camera--empty"><span className="placeholder">No frames yet</span></div>
+              ) : (
+                Object.entries(cameraFeeds).map(([topic, src]) => (
+                  <div key={topic} className="camera-card">
+                    <div className="camera-card__meta mono">
+                      <span className="camera-card__topic" title={topic}>{topic}</span>
+                      <span className="camera-card__hz">
+                        {cameraHz[topic] != null && cameraHz[topic]! > 0
+                          ? ` ~${cameraHz[topic]!.toFixed(1)} Hz`
+                          : " … Hz"}
+                      </span>
+                    </div>
+                    <div className="camera">
+                      {src ? <img src={src} alt={topic} /> : <span className="placeholder">decode error</span>}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+          <div className="center-visuals__map">
+            <div className="center-visuals__bar">
+              <span className="stage-label">Map</span>
+              <span className="stage-hint mono">
+                {mapStatus}
+                {robotPoseDisplay && (
+                  <span className="map-pose-badge" title="/amcl_pose">
+                    {" · "}{robotPoseDisplay}
+                  </span>
+                )}
+                {navTargetDisplay && (
+                  <span className="map-nav-badge" title="Drive target">
+                    {" · "}{navTargetDisplay}
+                  </span>
+                )}
+              </span>
+              <span className="map-bar-actions">
+                {navTargetDisplay && (
+                  <button
+                    type="button"
+                    className="map-cancel-btn"
+                    onClick={handleCancelDrive}
+                    title="Cancel navigation and stop robot"
+                  >
+                    ✕ Cancel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="map-kidnap-btn"
+                  onClick={handleLidarMapReset}
+                  disabled={!connected}
+                  title="After kidnap: stop the base, cancel nav, and ask robot-gateway to reset the LiDAR map (slam_toolbox clear_changes by default)"
+                >
+                  Reset LiDAR map
+                </button>
+              </span>
+            </div>
+            <div className="map-wrap">
+              <canvas
+                ref={mapCanvasRef}
+                onClick={handleMapClick}
+                className="map-canvas--interactive"
+                title="Click to set drive target"
+              />
+            </div>
+          </div>
+        </div>
+
+      </main>{/* end col-center */}
+
+      {/* ── Right resize handle ── */}
+      <div
+        className="resize-handle"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          draggingRef.current = { side: "right", startX: e.clientX, startWidth: rightWidth };
+        }}
+        title="Drag to resize"
+      />
+
+      {/* ═══════════════════════════════════════════════════════════
+           RIGHT PANEL — control interfaces
+          ═══════════════════════════════════════════════════════════ */}
+      <aside className="col-right" style={{ width: rightWidth, minWidth: rightWidth, maxWidth: rightWidth }}>
+
+        {/* ── Self active arm ── */}
+        <div className="side-section arm-ipc">
+          <div className="arm-ipc__head">
           <div>
-            <h2 className="arm-ipc__title">Self active arm</h2>
+            <h2 className="arm-ipc__title">Arm Controller</h2>
             <p className="arm-ipc__lede">
               Telemetry IPC: gateway applies <code>arm_joint_state</code> only when arm is{" "}
               <strong>on</strong>. Use joint hold to re-send measured pose at ~20&nbsp;Hz — disable it when{" "}
@@ -1525,10 +3277,325 @@ export default function App() {
             off to avoid competing streams.
           </p>
         </details>
-      </div>
+        </div>{/* end side-section arm-ipc */}
 
-      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
-        <h2>Arm utils (skills IPC)</h2>
+        {/* ── End-Effector Cartesian controller ── */}
+        <div className={`side-section ee-ctrl${eeSync ? " ee-ctrl--syncing" : ""}${wholeBodyMode ? " ee-ctrl--wholebody" : ""}`}>
+          <div className="ee-ctrl__header-row">
+            <h2 className="ee-ctrl__title">End-Effector</h2>
+            <button
+              type="button"
+              className={`wb-mode-btn${wholeBodyMode ? " wb-mode-btn--on" : ""}`}
+              title={wholeBodyMode
+                ? "Whole-body mode ON — EE target is in world frame, base moves too. Click to disable."
+                : "Arm-only mode — click to enable whole-body IK (arm + base, world-frame target)"}
+              onClick={() => setWholeBodyMode((m) => !m)}
+            >
+              {wholeBodyMode ? "⬡ Whole body" : "⬡ Arm only"}
+            </button>
+          </div>
+          <p className="ee-ctrl__lede">
+            {wholeBodyMode
+              ? <><span className="ee-ctrl__sync-live">⬡ whole-body</span> — target is in <strong>world frame</strong>; IK moves arm + drives base.</>
+              : eeSync
+                ? <><span className="ee-ctrl__sync-live">● live</span> — arm follows every change automatically.</>
+                : <>Drag the <span className="ee-ctrl__accent">green sphere</span> in the 3D viewer, or adjust
+                  sliders — then <strong>Send</strong>, or enable <strong>Sync</strong> to follow continuously.</>
+            }
+          </p>
+
+          {/* Position group */}
+          <div className="ee-ctrl__group">
+            <span className="ee-ctrl__group-label">
+              {wholeBodyMode ? "Position (metres · world frame)" : "Position (metres · base_link frame)"}
+            </span>
+            {(
+              [
+                { k: "x" as const, label: "X", hint: "0.08 – 0.45  (fwd+)", min: 0.08, max: 0.45, step: 0.005 },
+                { k: "y" as const, label: "Y", hint: "−0.30 – +0.20  (left+)", min: -0.30, max: 0.20, step: 0.005 },
+                { k: "z" as const, label: "Z", hint: "−0.05 – +0.40  (up+)", min: -0.05, max: 0.40, step: 0.005 },
+              ] as const
+            ).map(({ k, label, hint, min, max, step }) => (
+              <div key={k} className="ee-ctrl__row">
+                <span className="ee-ctrl__ax">{label}</span>
+                <input
+                  type="range"
+                  className="ee-ctrl__slider"
+                  min={min} max={max} step={step}
+                  value={eeTarget[k]}
+                  onChange={(e) => setEeTarget((p) => ({ ...p, [k]: +e.target.value }))}
+                />
+                <span className="ee-ctrl__num mono">{eeTarget[k].toFixed(3)}</span>
+                <span className="ee-ctrl__hint">{hint}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Actions */}
+          <div className="ee-ctrl__actions">
+            <button
+              type="button"
+              className={`ee-ctrl__sync-btn${eeSync ? " ee-ctrl__sync-btn--on" : ""}`}
+              disabled={!connected || !selfActiveArm}
+              onClick={() => setEeSync((s) => !s)}
+              title={eeSync ? "Sync ON — click to stop" : "Enable trajectory following (auto-send on every change)"}
+            >
+              {eeSync ? "⏹ Sync ON" : "▶ Sync"}
+            </button>
+            <button
+              type="button"
+              className="btn-primary ee-ctrl__send"
+              disabled={!connected || !selfActiveArm || eeSync}
+              title={eeSync ? "Sync mode is sending automatically" : "Send one arm_cartesian command"}
+              onClick={() =>
+                void sendArmCartesian(
+                  eeTarget.x, eeTarget.y, eeTarget.z,
+                  EE_FIXED_ROLL, EE_FIXED_PITCH, EE_FIXED_YAW,
+                )
+              }
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              className="btn-ghost ee-ctrl__reset"
+              onClick={() => {
+                setEeSync(false);
+                setEeTarget({ x: 0.41, y: -0.06, z: 0.21 });
+              }}
+            >
+              Rest
+            </button>
+          </div>
+          {!selfActiveArm && connected && (
+            <p className="ee-ctrl__gate-warn">Enable <strong>IPC arm commands</strong> above first.</p>
+          )}
+        </div>{/* end ee-ctrl */}
+
+        <div className="side-section joint-ctrl">
+        <div className="joint-ctrl__head">
+          <h2>Joint controller</h2>
+          <div className="joint-ctrl__ipc-toggle">
+            <span className="joint-ctrl__ipc-label">IPC arm commands</span>
+            <div className="segmented" role="group" aria-label="Enable IPC arm commands">
+              <button
+                type="button"
+                className={`arm-ipc__seg--off ${!selfActiveArm ? "is-selected" : ""}`}
+                disabled={!connected}
+                aria-pressed={!selfActiveArm}
+                onClick={() => setSelfActiveArm(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                className={`arm-ipc__seg--on ${selfActiveArm ? "is-selected" : ""}`}
+                disabled={!connected}
+                aria-pressed={selfActiveArm}
+                onClick={() => setSelfActiveArm(true)}
+              >
+                On
+              </button>
+            </div>
+            <span
+              className={`arm-ipc__pill ${!connected ? "arm-ipc__pill--muted" : selfActiveArm ? "arm-ipc__pill--ok" : "arm-ipc__pill--bad"}`}
+            >
+              {!connected ? "Disconnected" : selfActiveArm ? "IPC arm ON" : "IPC arm blocked"}
+            </span>
+          </div>
+        </div>
+        <p className="panel__micro panel__micro--tight">
+          Send <code className="app__code">arm_joint_state</code> via telemetry IPC ({" "}
+          <code className="app__code">/mars/arm/commands</code>).
+        </p>
+        <div className="joint-ctrl__grid">
+          {JOINT_CTRL_DEFS.map((jd, i) => (
+            <div key={jd.name} className="joint-ctrl__row">
+              <span className="joint-ctrl__name">{jd.name}</span>
+              <input
+                type="range"
+                min={jd.min}
+                max={jd.max}
+                step={0.001}
+                value={jointSliders[i] ?? 0}
+                disabled={!connected || !selfActiveArm}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setJointSliders((prev) => {
+                    const next = [...prev];
+                    next[i] = v;
+                    return next;
+                  });
+                }}
+              />
+              <span className="joint-ctrl__val mono">{(jointSliders[i] ?? 0).toFixed(3)}</span>
+              <span className="joint-ctrl__range">
+                [{jd.min.toFixed(2)},&nbsp;{jd.max.toFixed(2)}]
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="joint-ctrl__actions">
+          <button
+            type="button"
+            disabled={!connected || !selfActiveArm}
+            onClick={() => void sendJointSliders(jointSliders)}
+          >
+            Send
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={!jointLive || jointLive.position.length < 6}
+            onClick={() => {
+              if (!jointLive || jointLive.position.length < 6) return;
+              setJointSliders(jointLive.position.slice(0, 6).map((v) => +v.toFixed(4)));
+            }}
+          >
+            Sync from live
+          </button>
+        </div>
+        </div>{/* end joint-ctrl side-section */}
+
+        {/* ── Neck (head tilt) controller ── */}
+        <div className="side-section neck-ctrl">
+          <h2 className="neck-ctrl__title">Neck Controller</h2>
+          <p className="neck-ctrl__lede">
+            Sends <code>neck_joint_state</code> via telemetry IPC →{" "}
+            <code>/mars/head/set_position</code> (<code>std_msgs/Int32</code>, degrees).
+            Negative = look&nbsp;down, positive = look&nbsp;up. Action buttons load from{" "}
+            <code>config/neck-motion.yaml</code> (same tags as brain-rot <code>neck_motion</code>).
+          </p>
+          <div className="neck-ctrl__row">
+            <span className="neck-ctrl__label">Tilt</span>
+            <input
+              type="range"
+              className="neck-ctrl__slider"
+              min={-25}
+              max={30}
+              step={1}
+              value={neckAngleDeg}
+              disabled={!connected}
+              onChange={(e) => setNeckAngleDeg(Number(e.target.value))}
+            />
+            <span className="neck-ctrl__val mono">{neckAngleDeg}&deg;</span>
+          </div>
+          <div className="neck-ctrl__marks">
+            <span>-25° (down)</span>
+            <span>0°</span>
+            <span>+30° (up)</span>
+          </div>
+          <div className="neck-ctrl__actions">
+            <button
+              type="button"
+              disabled={!connected || neckBusy}
+              onClick={() => void sendNeckAngle(neckAngleDeg)}
+            >
+              Sync
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={!connected || neckBusy}
+              onClick={() => {
+                setNeckAngleDeg(0);
+                void sendNeckAngle(0);
+              }}
+            >
+              Default (0°)
+            </button>
+          </div>
+          <div className="neck-ctrl__actions neck-ctrl__actions--motion">
+            <span className="neck-ctrl__actions-label">Actions</span>
+            {neckMotionYamlError && (
+              <span className="emotions-ctrl__warn" style={{ flex: "1 1 100%" }}>
+                Failed to load neck motions: {neckMotionYamlError}
+              </span>
+            )}
+            {NECK_MOTIONS.map((m) => (
+              <button
+                key={m.tag}
+                type="button"
+                className="secondary"
+                disabled={!connected || neckBusy || !!neckMotionYamlError}
+                title={m.description ?? m.label}
+                onClick={() => void playNeckMotionByTag(m.tag)}
+              >
+                {neckBusy ? "…" : (
+                  <>
+                    {m.icon != null && m.icon !== "" ? (
+                      <span className="emotion-btn__icon" style={{ marginRight: "0.25rem" }}>{m.icon}</span>
+                    ) : null}
+                    <span>{m.label}</span>
+                  </>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>{/* end neck-ctrl side-section */}
+
+        {/* ── Emotion arm actions ── */}
+        <div className="side-section emotions-ctrl">
+          <h2 className="emotions-ctrl__title">Arm Emotions</h2>
+          <p className="emotions-ctrl__lede">
+            Loaded from <code>config/emotions.yaml</code>. Poses interpolate smoothly; animations follow
+            YAML keyframes (arm, neck, <code>cmd_vel</code>). Requires <strong>IPC arm On</strong> and a live
+            connection.
+          </p>
+          {emotionsYamlError && (
+            <p className="emotions-ctrl__warn" style={{ marginBottom: "0.5rem" }}>
+              Failed to load emotions: {emotionsYamlError}
+            </p>
+          )}
+
+          {/* Static emotion poses */}
+          <div className="emotions-ctrl__label">Poses</div>
+          <div className="emotions-ctrl__grid">
+            {poseEmotions.map((e) => (
+              <button
+                key={e.name}
+                type="button"
+                className={`emotion-btn${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
+                disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
+                title={e.description ?? e.label}
+                onClick={() => void playEmotionPose(e.name)}
+              >
+                <span className="emotion-btn__icon">{e.icon ?? "•"}</span>
+                <span className="emotion-btn__label">{e.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Animated actions */}
+          <div className="emotions-ctrl__label" style={{ marginTop: "0.75rem" }}>Animations</div>
+          <div className="emotions-ctrl__grid emotions-ctrl__grid--anim">
+            {animationEmotions.map((e) => (
+              <button
+                key={e.name}
+                type="button"
+                className={`emotion-btn emotion-btn--anim${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
+                disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
+                title={e.description ?? e.label}
+                onClick={() => void playEmotionAnimation(e.name)}
+              >
+                <span className="emotion-btn__icon">{e.icon ?? "•"}</span>
+                <span className="emotion-btn__label">{e.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {armBusy && (
+            <p className="emotions-ctrl__status">
+              <span className="emotions-ctrl__spinner" /> Playing…
+            </p>
+          )}
+          {!selfActiveArm && connected && (
+            <p className="emotions-ctrl__warn">Enable IPC arm to use emotions.</p>
+          )}
+        </div>{/* end emotions-ctrl side-section */}
+
+        <div className="side-section">
+          <h3 className="side-section__title">Arm utils (skills IPC)</h3>
         <p
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1571,10 +3638,10 @@ export default function App() {
             {armUtilsReply}
           </pre>
         )}
-      </div>
+        </div>{/* end arm utils side-section */}
 
-      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
-        <h2>brain-rot control (req-rep TCP)</h2>
+        <div className="side-section">
+          <h3 className="side-section__title">brain-rot control</h3>
         <p
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1621,10 +3688,10 @@ export default function App() {
             {brainRotReply}
           </pre>
         )}
-      </div>
+        </div>{/* end brain-rot control side-section */}
 
-      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
-        <h2>Brain TTS (telemetry IPC)</h2>
+        <div className="side-section">
+          <h3 className="side-section__title">Brain TTS</h3>
         <p
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1656,15 +3723,214 @@ export default function App() {
             Send to /brain/tts
           </button>
         </div>
+
+        {/* Emotion vocal quick-pick */}
+        <div className="tts-vocal-strip">
+          <span className="tts-vocal-strip__label">Quick lines</span>
+          <div className="tts-vocal-strip__buttons">
+            {EMOTIONS.map((e) => (
+              <button
+                key={e.name}
+                type="button"
+                className="tts-vocal-btn"
+                title={e.name}
+                disabled={!connected}
+                onClick={() => {
+                  const line = pickRandomVoiceLine(e.name);
+                  if (!line) return;
+                  setBrainTtsText(line);
+                  const ipc = JSON.stringify({ op: "brain_tts", text: line });
+                  void invoke("gateway_send", { line: ipc }).catch(() => {});
+                }}
+              >
+                {e.icon ?? "•"}
+              </button>
+            ))}
+          </div>
+        </div>
         {brainTtsStatus && (
           <p className="mono" style={{ fontSize: "0.72rem", color: "#8a8aaa", margin: "0.5rem 0 0" }}>
             {brainTtsStatus}
           </p>
         )}
-      </div>
+        </div>{/* end Brain TTS side-section */}
 
-      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
-        <h2>Skills (robot-gateway IPC)</h2>
+        {/* ── Mapping & Navigation ── */}
+        <details className="side-section side-section--collapsible" open>
+          <summary className="side-section__toggle">
+            <h3 className="side-section__title" style={{ margin: 0 }}>Mapping &amp; Navigation</h3>
+          </summary>
+
+          {/* Status row */}
+          <div className="nav-panel__status-row">
+            <span className="nav-panel__label">Mode</span>
+            {navMode ? (
+              <span className={`nav-panel__mode-badge nav-panel__mode-badge--${navMode}`}>{navMode}</span>
+            ) : (
+              <span className="nav-panel__mode-badge nav-panel__mode-badge--unknown">—</span>
+            )}
+            <span className="nav-panel__label" style={{ marginLeft: "0.75rem" }}>Map</span>
+            <span className="nav-panel__map-name">{navCurrentMap ?? "—"}</span>
+          </div>
+
+          {/* Mode switch */}
+          <div className="nav-panel__group">
+            <span className="nav-panel__group-label">Switch mode</span>
+            <div className="segmented nav-panel__mode-seg" role="group" aria-label="Switch navigation mode">
+              {(["navigation", "mapping", "mapfree"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={navMode === m ? "is-selected" : ""}
+                  disabled={!connected || navSvcBusy}
+                  onClick={() =>
+                    void callNavService("/nav/change_mode", "brain_messages/srv/ChangeNavigationMode", { mode: m })
+                  }
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Localize + Calibrate */}
+          <div className="nav-panel__group nav-panel__actions-row">
+            <button
+              type="button"
+              className="nav-panel__action-btn"
+              disabled={!connected || navSvcBusy}
+              title="Trigger grid scan-matcher to re-localize (std_srvs/Trigger → /navigation_grid_localizer/localize)"
+              onClick={() =>
+                void callNavService("/navigation_grid_localizer/localize", "std_srvs/srv/Trigger")
+              }
+            >
+              Localize
+            </button>
+            <button
+              type="button"
+              className="nav-panel__action-btn"
+              disabled={!connected || navSvcBusy}
+              title="Trigger IMU + wheel encoder calibration (std_srvs/Trigger → /calibrate)"
+              onClick={() =>
+                void callNavService("/calibrate", "std_srvs/srv/Trigger")
+              }
+            >
+              Calibrate
+            </button>
+          </div>
+
+          {/* Save map */}
+          <div className="nav-panel__group">
+            <span className="nav-panel__group-label">Save current map</span>
+            <div className="nav-panel__inline-row">
+              <input
+                type="text"
+                className="nav-panel__input"
+                placeholder="map name (e.g. home)"
+                value={navSaveMapName}
+                onChange={(e) => setNavSaveMapName(e.target.value)}
+                disabled={navSvcBusy}
+              />
+              <button
+                type="button"
+                disabled={!connected || navSvcBusy || !navSaveMapName.trim()}
+                onClick={() =>
+                  void callNavService("/nav/save_map", "brain_messages/srv/SaveMap", {
+                    map_name: navSaveMapName.trim(),
+                    overwrite: false,
+                  })
+                }
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                disabled={!connected || navSvcBusy || !navSaveMapName.trim()}
+                title="Overwrite existing map with this name"
+                onClick={() =>
+                  void callNavService("/nav/save_map", "brain_messages/srv/SaveMap", {
+                    map_name: navSaveMapName.trim(),
+                    overwrite: true,
+                  })
+                }
+              >
+                Overwrite
+              </button>
+            </div>
+          </div>
+
+          {/* Change navigation map */}
+          <div className="nav-panel__group">
+            <span className="nav-panel__group-label">Load navigation map</span>
+            <div className="nav-panel__inline-row">
+              <select
+                className="nav-panel__select"
+                value={navChangeMapTarget}
+                onChange={(e) => setNavChangeMapTarget(e.target.value)}
+                disabled={navSvcBusy}
+              >
+                <option value="">— select map —</option>
+                {navAvailableMaps.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!connected || navSvcBusy || !navChangeMapTarget}
+                onClick={() =>
+                  void callNavService("/nav/change_navigation_map", "brain_messages/srv/ChangeMap", {
+                    map_name: navChangeMapTarget,
+                  })
+                }
+              >
+                Load
+              </button>
+            </div>
+          </div>
+
+          {/* Delete map */}
+          <div className="nav-panel__group">
+            <span className="nav-panel__group-label">Delete map</span>
+            <div className="nav-panel__inline-row">
+              <select
+                className="nav-panel__select"
+                value={navDeleteMapTarget}
+                onChange={(e) => setNavDeleteMapTarget(e.target.value)}
+                disabled={navSvcBusy}
+              >
+                <option value="">— select map —</option>
+                {navAvailableMaps.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="nav-panel__delete-btn"
+                disabled={!connected || navSvcBusy || !navDeleteMapTarget}
+                onClick={() =>
+                  void callNavService("/nav/delete_map", "brain_messages/srv/DeleteMap", {
+                    map_name: navDeleteMapTarget,
+                  })
+                }
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+
+          {/* Service reply */}
+          {navSvcReply && (
+            <p className={`nav-panel__reply ${navSvcReply.ok ? "nav-panel__reply--ok" : "nav-panel__reply--err"}`}>
+              {navSvcReply.ok ? "✓" : "✗"} {navSvcReply.message}
+            </p>
+          )}
+          {navSvcBusy && (
+            <p className="nav-panel__reply nav-panel__reply--busy">Calling service…</p>
+          )}
+        </details>{/* end Mapping & Navigation */}
+
+        <details className="side-section side-section--collapsible">
+          <summary className="side-section__toggle"><h3 className="side-section__title" style={{ margin: 0 }}>Skills (IPC)</h3></summary>
         <p
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1842,10 +4108,10 @@ export default function App() {
             {skillsReply ? formatJsonMaybe(skillsReply) : "—"}
           </pre>
         </details>
-      </div>
+        </details>{/* end Skills collapsible */}
 
-      <div className="panel panel-wide teleop-leader" style={{ marginBottom: "1rem" }}>
-        <h2>Leader arm teleop (@teleop)</h2>
+        <details className="side-section side-section--collapsible">
+          <summary className="side-section__toggle"><h3 className="side-section__title" style={{ margin: 0 }}>Leader arm teleop</h3></summary>
         <p
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1983,309 +4249,173 @@ export default function App() {
           Last receiver service reply
         </p>
         <pre className="skills-reply mono">{teleopReceiverReply || "—"}</pre>
-      </div>
+        </details>{/* end Leader arm collapsible */}
 
-      <div className="grid">
-        <div className="panel panel-cameras">
-          <h2>Cameras</h2>
-          <p
-            className="mono"
-            style={{ fontSize: "0.72rem", color: "#8a8aaa", margin: "0 0 0.5rem" }}
-          >
-            One card per topic from <code>robot-gateway</code> (default: main + arm compressed).
-            Hz = rolling rate from frame arrivals.
+        {/* ── Base Target (keypoint follower) ── */}
+        <div className="side-section base-target-section">
+          <h3 className="side-section__title">Base Target</h3>
+          <p className="side-section__hint">
+            Drag the <span style={{ color: "#cc66ff" }}>purple disk</span> on the 3D viewer ground
+            to set a 2D base goal, or enter world-frame coordinates.
+            <br />
+            <strong>Whole-body IK</strong> will also move the base when the EE target is out of arm reach.
           </p>
-          <div className="camera-grid">
-            {Object.keys(cameraFeeds).length === 0 ? (
-              <div className="camera camera--empty">
-                <span className="placeholder">No frames yet</span>
-              </div>
-            ) : (
-              Object.entries(cameraFeeds).map(([topic, src]) => (
-                <div key={topic} className="camera-card">
-                  <div className="camera-card__meta mono">
-                    <span className="camera-card__topic" title={topic}>
-                      {topic}
-                    </span>
-                    <span className="camera-card__hz">
-                      {cameraHz[topic] != null && cameraHz[topic]! > 0
-                        ? ` ~${cameraHz[topic]!.toFixed(1)} Hz`
-                        : " … Hz"}
-                    </span>
-                  </div>
-                  <div className="camera">
-                    {src ? (
-                      <img src={src} alt={topic} />
-                    ) : (
-                      <span className="placeholder">decode error</span>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
 
-        <div className="panel">
-          <h2>Map</h2>
-          <p
-            className="mono"
-            style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.5rem" }}
-          >
-            {mapStatus}
-          </p>
-          <div className="map-wrap">
-            <canvas ref={mapCanvasRef} />
-          </div>
-        </div>
-
-        <div className="panel">
-          <h2>Arm joints</h2>
-          {jointLive && jointLive.position.length > 0 ? (
-            <table className="joints">
-              <thead>
-                <tr>
-                  <th>Joint</th>
-                  <th>Position (rad)</th>
-                  <th>Velocity</th>
-                  <th>Effort</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jointLive.position.map((p, i) => (
-                  <tr key={i}>
-                    <td>{jointLive.names[i] ?? `j${i}`}</td>
-                    <td>{p.toFixed(4)}</td>
-                    <td>
-                      {jointLive.velocity[i] !== undefined
-                        ? jointLive.velocity[i]!.toFixed(4)
-                        : "—"}
-                    </td>
-                    <td>
-                      {jointLive.effort[i] !== undefined
-                        ? jointLive.effort[i]!.toFixed(4)
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <span className="placeholder" style={{ color: "#666" }}>
-              No joint data
-            </span>
+          {/* Enable button — places the disk when no target is set */}
+          {!baseTarget && (
+            <button
+              type="button"
+              className="secondary base-target__enable-btn"
+              title="Place the purple goal disk in front of the robot so you can drag it"
+              onClick={() => {
+                const pose = robotPoseRef.current;
+                if (pose) {
+                  // 0.5 m in front of the robot's current heading
+                  setBaseTarget({
+                    worldX: pose.worldX + Math.cos(pose.yaw) * 0.5,
+                    worldY: pose.worldY + Math.sin(pose.yaw) * 0.5,
+                  });
+                } else {
+                  // No pose available — place 0.5 m in front of origin
+                  setBaseTarget({ worldX: 0.5, worldY: 0 });
+                }
+              }}
+            >
+              ⬤ Enable base target
+            </button>
           )}
-          <details className="onboard">
-            <summary>Other data on the robot (innate-os / Maurice)</summary>
-            <ul>
-              <li>
-                <strong>Base:</strong> <code>/odom</code>, <code>/cmd_vel</code>, battery via
-                bringup
-              </li>
-              <li>
-                <strong>Arm:</strong> <code>/mars/arm/state</code>,{" "}
-                <code>/mars/arm/commands</code>, <code>/joint_states</code>, MoveIt services
-              </li>
-              <li>
-                <strong>Cameras:</strong>{" "}
-                <code>/mars/main_camera/left/image_raw/compressed</code>, arm camera
-              </li>
-              <li>
-                <strong>Nav:</strong> <code>/map</code>, <code>/amcl_pose</code>, costmaps,
-                <code>/nav/current_mode</code>
-              </li>
-              <li>
-                <strong>Brain / cloud:</strong> separate WebSocket to agent (not this bridge); TTS
-                via <code>/brain/tts</code> from this UI when gateway advertises that topic
-              </li>
-            </ul>
-            <p style={{ margin: "0.5rem 0 0", color: "#666" }}>
-              Gateway subscribes to a small set; add more in{" "}
-              <code className="mono">robot-gateway</code> + ROS topics as needed.
+
+          {/* World-frame position display */}
+          <div className="base-target__coords">
+            <span className="base-target__label">Target</span>
+            {baseTarget
+              ? <span className="base-target__val mono">
+                  x: {baseTarget.worldX.toFixed(2)} m&ensp;
+                  y: {baseTarget.worldY.toFixed(2)} m
+                </span>
+              : <span className="base-target__none">not set — drag purple disk ↓</span>
+            }
+          </div>
+
+          {/* Orientation (heading toward target) */}
+          {baseTarget && robotPoseRef.current && (() => {
+            const dx = baseTarget.worldX - robotPoseRef.current!.worldX;
+            const dy = baseTarget.worldY - robotPoseRef.current!.worldY;
+            const dist = Math.sqrt(dx*dx + dy*dy);
+            return (
+              <div className="base-target__dist">
+                dist: <span className="mono">{dist.toFixed(2)} m</span>
+              </div>
+            );
+          })()}
+
+          <div className="base-target__actions">
+            <button
+              type="button"
+              disabled={!connected || !baseTarget}
+              onClick={() => void sendBaseTargetCmdVel()}
+              title="Send a single proportional cmd_vel toward the base target"
+            >
+              Step →
+            </button>
+            <button
+              type="button"
+              className={autoDriveRef.current ? "secondary base-target__auto--on" : "secondary"}
+              disabled={!connected || !baseTarget}
+              onClick={toggleAutoDrive}
+              title="Start/stop auto-driving to the base target at 5 Hz"
+            >
+              {autoDriveRef.current ? "⏹ Stop auto" : "▶ Auto drive"}
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                if (autoDriveRef.current) {
+                  clearInterval(autoDriveRef.current);
+                  autoDriveRef.current = null;
+                }
+                setBaseTarget(null);
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        {/* ── Base teleop ── */}
+        <div className="side-section">
+          <h3 className="side-section__title">Base teleop</h3>
+          <div className="teleop">
+            <p className="side-section__hint">
+              linear.x <strong>m/s</strong> · angular.z <strong>rad/s</strong>
             </p>
-          </details>
-        </div>
-
-        <div className="panel teleop">
-          <h2>Base teleop</h2>
-          <p
-            style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.5rem" }}
-          >
-            <code>geometry_msgs/Twist</code>: linear.x in <strong>m/s</strong>, angular.z in{" "}
-            <strong>rad/s</strong>. Sliders set the max while you hold a direction.
-          </p>
-          <div className="slider-row">
-            <label>
-              Max linear (m/s)
-              <input
-                type="range"
-                min={0}
-                max={0.35}
-                step={0.005}
-                value={linear}
-                onChange={(e) => setLinear(Number(e.target.value))}
-              />
-            </label>
-            <span className="mono">{linear.toFixed(3)}</span>
-          </div>
-          <div className="slider-row">
-            <label>
-              Max angular (rad/s)
-              <input
-                type="range"
-                min={0}
-                max={1.2}
-                step={0.02}
-                value={angular}
-                onChange={(e) => setAngular(Number(e.target.value))}
-              />
-            </label>
-            <span className="mono">{angular.toFixed(3)}</span>
-          </div>
-          <div className="pad">
-            <span className="spacer" />
-            <button
-              type="button"
-              onMouseDown={() => void sendCmdVel(linear, 0)}
-              onMouseUp={() => void sendCmdVel(0, 0)}
-              onMouseLeave={() => void sendCmdVel(0, 0)}
-            >
-              ↑
-            </button>
-            <span className="spacer" />
-            <button
-              type="button"
-              onMouseDown={() => void sendCmdVel(0, angular)}
-              onMouseUp={() => void sendCmdVel(0, 0)}
-              onMouseLeave={() => void sendCmdVel(0, 0)}
-            >
-              ↺
-            </button>
-            <button
-              type="button"
-              onMouseDown={() => void sendCmdVel(0, 0)}
-              onMouseUp={() => void sendCmdVel(0, 0)}
-            >
-              ■
-            </button>
-            <button
-              type="button"
-              onMouseDown={() => void sendCmdVel(0, -angular)}
-              onMouseUp={() => void sendCmdVel(0, 0)}
-              onMouseLeave={() => void sendCmdVel(0, 0)}
-            >
-              ↻
-            </button>
-            <span className="spacer" />
-            <button
-              type="button"
-              onMouseDown={() => void sendCmdVel(-linear, 0)}
-              onMouseUp={() => void sendCmdVel(0, 0)}
-              onMouseLeave={() => void sendCmdVel(0, 0)}
-            >
-              ↓
-            </button>
-            <span className="spacer" />
+            <div className="slider-row">
+              <label>
+                Linear
+                <input type="range" min={0} max={0.35} step={0.005} value={linear} onChange={(e) => setLinear(Number(e.target.value))} />
+              </label>
+              <span className="mono">{linear.toFixed(3)}</span>
+            </div>
+            <div className="slider-row">
+              <label>
+                Angular
+                <input type="range" min={0} max={1.2} step={0.02} value={angular} onChange={(e) => setAngular(Number(e.target.value))} />
+              </label>
+              <span className="mono">{angular.toFixed(3)}</span>
+            </div>
+            <div className="pad">
+              <span className="spacer" />
+              <button type="button" onMouseDown={() => void sendCmdVel(linear, 0)} onMouseUp={() => void sendCmdVel(0, 0)} onMouseLeave={() => void sendCmdVel(0, 0)}>↑</button>
+              <span className="spacer" />
+              <button type="button" onMouseDown={() => void sendCmdVel(0, angular)} onMouseUp={() => void sendCmdVel(0, 0)} onMouseLeave={() => void sendCmdVel(0, 0)}>↺</button>
+              <button type="button" onMouseDown={() => void sendCmdVel(0, 0)} onMouseUp={() => void sendCmdVel(0, 0)}>■</button>
+              <button type="button" onMouseDown={() => void sendCmdVel(0, -angular)} onMouseUp={() => void sendCmdVel(0, 0)} onMouseLeave={() => void sendCmdVel(0, 0)}>↻</button>
+              <span className="spacer" />
+              <button type="button" onMouseDown={() => void sendCmdVel(-linear, 0)} onMouseUp={() => void sendCmdVel(0, 0)} onMouseLeave={() => void sendCmdVel(0, 0)}>↓</button>
+              <span className="spacer" />
+            </div>
           </div>
         </div>
 
-        <div className="panel panel-wide joint-history">
+        {/* ── Joint history ── */}
+        <div className="side-section joint-history">
           <div className="joint-history__head">
             <div className="joint-history__intro">
               <h2 className="joint-history__title">Joint history</h2>
               <p className="joint-history__lede">
-                Last 400 samples from <code>/mars/arm/state</code> (or <code>ROBOT_TOPIC_JOINTS</code>).
-                Velocity/effort may be flat if the driver omits them.
-                {!plottingEnabled && (
-                  <span className="joint-history__hint"> Live joint table still updates.</span>
-                )}
+                Last 400 samples · velocity/effort may be flat.
+                {!plottingEnabled && <span className="joint-history__hint"> Table still updates.</span>}
               </p>
             </div>
             <div className="joint-history__toolbar">
-              <span className="joint-history__toolbar-label" id="joint-plot-label">
-                Charts
-              </span>
-              <div
-                className="segmented"
-                role="group"
-                aria-labelledby="joint-plot-label"
-                aria-label="Record joint history and show charts"
-              >
+              <span className="joint-history__toolbar-label" id="joint-plot-label">Charts</span>
+              <div className="segmented" role="group" aria-labelledby="joint-plot-label">
                 <button
                   type="button"
                   className={`arm-ipc__seg--off ${!plottingEnabled ? "is-selected" : ""}`}
                   aria-pressed={!plottingEnabled}
-                  onClick={() => {
-                    setPlottingEnabled((prev) => {
-                      if (prev) setJointHistory([]);
-                      return false;
-                    });
-                  }}
-                >
-                  Off
-                </button>
+                  onClick={() => { setPlottingEnabled((prev) => { if (prev) setJointHistory([]); return false; }); }}
+                >Off</button>
                 <button
                   type="button"
                   className={`arm-ipc__seg--on ${plottingEnabled ? "is-selected" : ""}`}
                   aria-pressed={plottingEnabled}
                   onClick={() => setPlottingEnabled(true)}
-                >
-                  On
-                </button>
+                >On</button>
               </div>
             </div>
           </div>
           {plottingEnabled ? (
             <JointCharts names={jointLive?.names ?? []} samples={jointHistory} />
           ) : (
-            <p className="joint-history__empty">
-              Plotting is off by default to save CPU. Turn <strong>Charts</strong> on to record and display
-              joint traces.
-            </p>
+            <p className="joint-history__empty">Plotting off — turn <strong>Charts</strong> on to record.</p>
           )}
         </div>
-      </div>
 
-      <div className="panel panel--ipc-telemetry">
-        <div className="ipc-telemetry__head">
-          <div>
-            <h2 className="panel__title-tight">Telemetry IPC stream</h2>
-            <p className="panel__micro">
-              NDJSON from <code className="app__code">{addr.trim() || "—"}</code>. Large image/map
-              payloads are summarized so the UI stays responsive.
-            </p>
-          </div>
-          <div className="ipc-telemetry__stats" aria-live="polite">
-            <span className="ipc-telemetry__stat">
-              <span className="ipc-telemetry__stat-label">Messages</span>
-              <span className="ipc-telemetry__stat-value">{ipcMsgCount}</span>
-            </span>
-            <span className="ipc-telemetry__stat">
-              <span className="ipc-telemetry__stat-label">~Hz</span>
-              <span className="ipc-telemetry__stat-value">{connected ? ipcHz : "—"}</span>
-            </span>
-          </div>
-        </div>
-        {ipcMeta ? (
-          <dl className="ipc-telemetry__meta">
-            <div>
-              <dt>Channel</dt>
-              <dd>{ipcMeta.channel}</dd>
-            </div>
-            <div>
-              <dt>Topic</dt>
-              <dd title={ipcMeta.topic}>{ipcMeta.topic}</dd>
-            </div>
-          </dl>
-        ) : (
-          <p className="ipc-telemetry__meta ipc-telemetry__meta--empty">
-            {connected ? "No parsed frame yet." : "Connect to see channel / topic."}
-          </p>
-        )}
-        <pre className="telemetry-preview telemetry-preview--ipc" tabIndex={0}>
-          {ipcPreview}
-        </pre>
-      </div>
+      </aside>{/* end col-right */}
+
+      </div>{/* end app-body */}
     </div>
   );
 }

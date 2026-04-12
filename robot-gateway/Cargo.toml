@@ -6,9 +6,11 @@ description = "Rosbridge WebSocket client bridging robot telemetry to local TCP 
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+robot-planner = { path = "../robot-planner" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

@@ -11,6 +11,18 @@ pub fn subscribe(id: impl Into<String>, topic: &str, msg_type: &str) -> Value {
     })
 }
 
+/// Subscribe to a compressed-image topic with `queue_length: 1` so rosbridge
+/// always discards stale frames and only delivers the newest one.
+pub fn subscribe_image(id: impl Into<String>, topic: &str) -> Value {
+    json!({
+        "op": "subscribe",
+        "id": id.into(),
+        "topic": topic,
+        "type": MSG_COMPRESSED_IMAGE,
+        "queue_length": 1,
+    })
+}
+
 pub fn advertise(id: impl Into<String>, topic: &str, msg_type: &str) -> Value {
     json!({
         "op": "advertise",
@@ -67,6 +79,7 @@ pub fn send_action_goal(
 }
 
 pub const MSG_JOINT_STATE: &str = "sensor_msgs/msg/JointState";
+pub const MSG_ODOMETRY: &str = "nav_msgs/msg/Odometry";
 /// `std_msgs/Float64MultiArray` — maurice `arm` subscribes on `/mars/arm/commands`.
 pub const MSG_FLOAT64_MULTI_ARRAY: &str = "std_msgs/msg/Float64MultiArray";
 pub const MSG_TWIST: &str = "geometry_msgs/msg/Twist";
@@ -75,6 +88,8 @@ pub const MSG_COMPRESSED_IMAGE: &str = "sensor_msgs/msg/CompressedImage";
 pub const MSG_POSE_WITH_COV: &str = "geometry_msgs/msg/PoseWithCovarianceStamped";
 pub const MSG_AVAILABLE_SKILLS: &str = "brain_messages/msg/AvailableSkills";
 pub const MSG_STRING: &str = "std_msgs/msg/String";
+/// `std_msgs/Int32` — used by the maurice head driver on `/mars/head/set_position`.
+pub const MSG_INT32: &str = "std_msgs/msg/Int32";
 
 /// [`rosapi`](https://github.com/RobotWebTools/rosbridge_suite) must be running next to `rosbridge_server`.
 pub const ROSAPI_SRV_TOPICS: &str = "/rosapi/topics";
