@@ -598,6 +598,14 @@ export default function App() {
   const pendingCameraFrameRef = useRef<Record<string, string>>({});
   const pendingCameraHzRef = useRef<Record<string, number>>({});
   const cameraRafRef = useRef<number | null>(null);
+  /** Pending joint data buffered between IPC events and the next animation-frame flush. */
+  const pendingJointRef = useRef<{
+    names: string[];
+    position: number[];
+    velocity: number[];
+    effort: number[];
+  } | null>(null);
+  const jointRafRef = useRef<number | null>(null);
   /** cmd_vel: linear x (m/s), angular z (rad/s) — Twist uses SI units */
   const [linear, setLinear] = useState(0.08);
   const [angular, setAngular] = useState(0.35);
@@ -732,9 +740,6 @@ export default function App() {
   const [transcriptLog, setTranscriptLog] = useState<TranscriptEntry[]>([]);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
   const transcriptMaxEntries = 100;
-  // Latest transcript shown as a speech bubble in the 3D view; auto-clears after 6 s.
-  const [visibleTranscript, setVisibleTranscript] = useState<string | null>(null);
-  const transcriptBubbleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ── Mapping / Navigation status (from mode_manager topics) ───────────────
   const [navMode, setNavMode] = useState<string | null>(null);
@@ -876,13 +881,6 @@ export default function App() {
     return `ws://${ip}:${p}`;
   }, [robotIp, rosbridgePort, rgWsUrl]);
 
-  useEffect(() => {
-    if (transcriptLog.length === 0) return;
-    const latest = transcriptLog[transcriptLog.length - 1]!;
-    setVisibleTranscript(latest.text);
-    if (transcriptBubbleTimer.current) clearTimeout(transcriptBubbleTimer.current);
-    transcriptBubbleTimer.current = setTimeout(() => setVisibleTranscript(null), 6000);
-  }, [transcriptLog]);
 
   useEffect(() => {
     try {
@@ -999,7 +997,7 @@ export default function App() {
   }, [plottingEnabled]);
 
   useEffect(() => {
-    jointLiveRef.current = jointLive;
+    if (jointLive) jointLiveRef.current = jointLive;
   }, [jointLive]);
 
   useEffect(() => {
@@ -1152,7 +1150,11 @@ export default function App() {
   /** Drive-to-base-target: sends a proportional cmd_vel toward baseTarget (world frame). */
   const sendBaseTargetCmdVel = useCallback(async () => {
     const pose = robotPoseRef.current;
-    if (!pose || !baseTarget) return;
+    if (!baseTarget) return;
+    if (!pose) {
+      setLastError("Base target: no robot pose — waiting for AMCL / pose telemetry");
+      return;
+    }
     const dx = baseTarget.worldX - pose.worldX;
     const dy = baseTarget.worldY - pose.worldY;
     const dist = Math.sqrt(dx * dx + dy * dy);
@@ -1217,7 +1219,7 @@ export default function App() {
   }, [connected, selfActiveArm, sendSelfActiveArm]);
 
   useEffect(() => {
-    if (!connected || !selfActiveArm || !streamArmHold) return;
+    if (!connected || !selfActiveArm || !streamArmHold || armBusy) return;
     const id = window.setInterval(() => {
       const j = jointLiveRef.current;
       if (!j || j.position.length < 6) return;
@@ -1228,7 +1230,7 @@ export default function App() {
       void invoke("gateway_send", { line });
     }, 50);
     return () => clearInterval(id);
-  }, [connected, selfActiveArm, streamArmHold]);
+  }, [connected, selfActiveArm, streamArmHold, armBusy]);
 
   const brainRotControl = useCallback(
     async (payload: Record<string, unknown>) => {
@@ -1263,6 +1265,49 @@ export default function App() {
     },
     [],
   );
+
+  const linearRef = useRef(linear);
+  linearRef.current = linear;
+  const angularRef = useRef(angular);
+  angularRef.current = angular;
+
+  useEffect(() => {
+    const pressed = new Set<string>();
+
+    const computeVel = () => {
+      let lx = 0;
+      let az = 0;
+      if (pressed.has("ArrowUp")) lx += linearRef.current;
+      if (pressed.has("ArrowDown")) lx -= linearRef.current;
+      if (pressed.has("ArrowLeft")) az += angularRef.current;
+      if (pressed.has("ArrowRight")) az -= angularRef.current;
+      return { lx, az };
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") return;
+      e.preventDefault();
+      if (pressed.has(e.key)) return;
+      pressed.add(e.key);
+      const { lx, az } = computeVel();
+      void sendCmdVel(lx, az);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!pressed.has(e.key)) return;
+      pressed.delete(e.key);
+      const { lx, az } = computeVel();
+      void sendCmdVel(lx, az);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [sendCmdVel]);
 
   const sendBrainTts = useCallback(async () => {
     const text = brainTtsText.trim();
@@ -1308,22 +1353,28 @@ export default function App() {
             const pos = (m.position as number[]) ?? [];
             const vel = (m.velocity as number[]) ?? [];
             const eff = (m.effort as number[]) ?? [];
-            setJointLive({
-              names,
-              position: pos,
-              velocity: vel,
-              effort: eff,
-            });
-            if (plottingEnabledRef.current) {
-              setJointHistory((h) => {
-                const sample: JointSample = {
-                  t: Date.now(),
-                  pos: [...pos],
-                  vel: [...vel],
-                  eff: [...eff],
-                };
-                const next = [...h, sample];
-                return next.length > 400 ? next.slice(-400) : next;
+            const jd = { names, position: pos, velocity: vel, effort: eff };
+            pendingJointRef.current = jd;
+            jointLiveRef.current = jd;
+            if (jointRafRef.current === null) {
+              jointRafRef.current = requestAnimationFrame(() => {
+                jointRafRef.current = null;
+                const pending = pendingJointRef.current;
+                if (!pending) return;
+                pendingJointRef.current = null;
+                setJointLive(pending);
+                if (plottingEnabledRef.current) {
+                  setJointHistory((h) => {
+                    const sample: JointSample = {
+                      t: Date.now(),
+                      pos: [...pending.position],
+                      vel: [...pending.velocity],
+                      eff: [...pending.effort],
+                    };
+                    const next = [...h, sample];
+                    return next.length > 400 ? next.slice(-400) : next;
+                  });
+                }
               });
             }
           }
@@ -1522,6 +1573,8 @@ export default function App() {
         setConnected(false);
         setJointLive(null);
         setJointHistory([]);
+        pendingJointRef.current = null;
+        if (jointRafRef.current !== null) { cancelAnimationFrame(jointRafRef.current); jointRafRef.current = null; }
         clearAllCameras();
         setIpcMeta(null);
         setIpcPreview("—");
@@ -1737,15 +1790,16 @@ export default function App() {
   const runArmUtils = useCallback(
     async (command: "torque_on" | "torque_off" | "reboot_arm") => {
       setArmUtilsReply(null);
+      const serviceMap: Record<string, string> = {
+        torque_on: "/mars/arm/torque_on",
+        torque_off: "/mars/arm/torque_off",
+        reboot_arm: "/mars/arm/reboot",
+      };
       const line = JSON.stringify({
-        op: "send_action_goal",
+        op: "call_service",
         id: `arm-utils-${Date.now()}`,
-        action: "execute_skill",
-        type: "brain_messages/action/ExecuteSkill",
-        goal: {
-          skill_type: "innate-os/arm_utils",
-          inputs: JSON.stringify({ command }),
-        },
+        service: serviceMap[command],
+        type: "std_srvs/srv/Trigger",
       });
       const r = await skillsInvoke(line);
       setArmUtilsReply(r ? formatJsonMaybe(r) : null);
@@ -2903,8 +2957,10 @@ export default function App() {
               mapMsgRef={lastMapMsgRef}
               robotPoseRef={robotPoseRef}
               baseTarget={(() => {
-                if (!baseTarget || !robotPoseRef.current) return null;
-                const { worldX: bx, worldY: by, yaw } = robotPoseRef.current;
+                if (!baseTarget) return null;
+                const pose = robotPoseRef.current;
+                if (!pose) return { fwd: baseTarget.worldX, left: baseTarget.worldY };
+                const { worldX: bx, worldY: by, yaw } = pose;
                 const dx = baseTarget.worldX - bx;
                 const dy = baseTarget.worldY - by;
                 const cos = Math.cos(yaw);
@@ -2924,13 +2980,17 @@ export default function App() {
               navPathRef={navPathRef}
             />
 
-            {/* ── Speech bubble from robot mic (transcript overlay) ── */}
-            {visibleTranscript && (
-              <div className="speech-bubble-overlay" key={visibleTranscript}>
-                <div className="speech-bubble">
-                  <span className="speech-bubble__icon">🎤</span>
-                  <span className="speech-bubble__text">{visibleTranscript}</span>
-                </div>
+            {/* ── Transcript subtitle overlay (center-bottom of 3D viewer) ── */}
+            {transcriptLog.length > 0 && (
+              <div className="transcript-subtitle-overlay">
+                {transcriptLog.slice(-3).map((e, i) => (
+                  <div
+                    key={e.ts}
+                    className={`transcript-subtitle-line${i === transcriptLog.slice(-3).length - 1 ? " transcript-subtitle-line--latest" : ""}`}
+                  >
+                    {e.text}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -3600,8 +3660,8 @@ export default function App() {
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
         >
-          Calls <code>innate-os/arm_utils</code> via the skills port (9843) →{" "}
-          <code>brain_client</code> → ROS service on the robot.{" "}
+          Calls ROS services directly via the skills port (9843) →{" "}
+          rosbridge → <code>/mars/arm/*</code> (<code>std_srvs/Trigger</code>).{" "}
           <code>reboot_arm</code> clears Dynamixel hardware errors.{" "}
           <code>torque_off</code> lets you reposition the arm by hand.
         </p>
@@ -4308,22 +4368,27 @@ export default function App() {
               </div>
             );
           })()}
+          {baseTarget && !robotPoseRef.current && (
+            <div className="base-target__dist" style={{ color: "#cc4444" }}>
+              ⚠ No pose — connect robot + AMCL for Step / Auto drive
+            </div>
+          )}
 
           <div className="base-target__actions">
             <button
               type="button"
-              disabled={!connected || !baseTarget}
+              disabled={!connected || !baseTarget || !robotPoseRef.current}
               onClick={() => void sendBaseTargetCmdVel()}
-              title="Send a single proportional cmd_vel toward the base target"
+              title={!robotPoseRef.current ? "Needs robot pose (AMCL)" : "Send a single proportional cmd_vel toward the base target"}
             >
               Step →
             </button>
             <button
               type="button"
               className={autoDriveRef.current ? "secondary base-target__auto--on" : "secondary"}
-              disabled={!connected || !baseTarget}
+              disabled={!connected || !baseTarget || !robotPoseRef.current}
               onClick={toggleAutoDrive}
-              title="Start/stop auto-driving to the base target at 5 Hz"
+              title={!robotPoseRef.current ? "Needs robot pose (AMCL)" : "Start/stop auto-driving to the base target at 5 Hz"}
             >
               {autoDriveRef.current ? "⏹ Stop auto" : "▶ Auto drive"}
             </button>

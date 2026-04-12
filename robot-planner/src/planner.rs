@@ -278,6 +278,19 @@ pub fn smooth_path(
     beta: f64,
     iterations: usize,
 ) -> Vec<(f64, f64)> {
+    smooth_path_safe(path, alpha, beta, iterations, None)
+}
+
+/// Obstacle-aware variant: rejects smoothing updates that would move a point
+/// into a blocked cell.  When `grid` is `None`, behaves identically to the
+/// original unconstrained smoother.
+pub fn smooth_path_safe(
+    path: &[(f64, f64)],
+    alpha: f64,
+    beta: f64,
+    iterations: usize,
+    grid: Option<&OccGrid>,
+) -> Vec<(f64, f64)> {
     if path.len() < 3 {
         return path.to_vec();
     }
@@ -285,10 +298,20 @@ pub fn smooth_path(
     for _ in 0..iterations {
         for i in 1..p.len() - 1 {
             let (ox, oy) = path[i];
-            p[i].0 += alpha * (ox - p[i].0)
+            let nx = p[i].0
+                + alpha * (ox - p[i].0)
                 + beta * (p[i - 1].0 + p[i + 1].0 - 2.0 * p[i].0);
-            p[i].1 += alpha * (oy - p[i].1)
+            let ny = p[i].1
+                + alpha * (oy - p[i].1)
                 + beta * (p[i - 1].1 + p[i + 1].1 - 2.0 * p[i].1);
+            // Only apply the update if the new position is free (or no grid given)
+            let free = match grid {
+                Some(g) => g.world_to_cell(nx, ny).map(|(cx, cy)| g.is_free(cx, cy)).unwrap_or(false),
+                None => true,
+            };
+            if free {
+                p[i] = (nx, ny);
+            }
         }
     }
     p
@@ -498,6 +521,14 @@ pub fn plan(
         )
     })?;
 
+    if !grid.is_free(sc.0, sc.1) {
+        bail!(
+            "start cell ({},{}) is blocked (robot may be inside an inflated obstacle boundary)",
+            sc.0,
+            sc.1
+        );
+    }
+
     if !grid.is_free(gc.0, gc.1) {
         bail!(
             "goal cell ({},{}) is blocked (occupied or too close to obstacle)",
@@ -526,8 +557,8 @@ pub fn plan(
     // Downsample: keep every 4th cell + endpoints
     let world = downsample(&world, 4);
 
-    // Gradient-descent smoothing (alpha=data weight, beta=smooth weight)
-    let smoothed = smooth_path(&world, 0.3, 0.6, 120);
+    // Obstacle-aware gradient-descent smoothing
+    let smoothed = smooth_path_safe(&world, 0.3, 0.6, 120, Some(grid));
 
     // Trapezoidal speed profile
     let speeds = velocity_profile(&smoothed, max_speed, max_accel);

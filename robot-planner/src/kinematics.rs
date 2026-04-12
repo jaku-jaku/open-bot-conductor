@@ -179,23 +179,27 @@ fn numerical_jacobian(
     let mut j = DMatrix::<f64>::zeros(n, 6);
 
     for i in 0..6 {
-        let mut q_plus = *q_now;
-        q_plus[i] = (q_plus[i] + EPS).clamp(LIMITS[i][0], LIMITS[i][1]);
-        let actual_eps = q_plus[i] - q_now[i];
+        let mut q_pert = *q_now;
+        q_pert[i] = (q_pert[i] + EPS).clamp(LIMITS[i][0], LIMITS[i][1]);
+        let mut actual_eps = q_pert[i] - q_now[i];
+        // If forward perturbation is zero (at upper limit), try backward
         if actual_eps.abs() < 1e-14 {
-            continue;
+            q_pert[i] = (q_now[i] - EPS).clamp(LIMITS[i][0], LIMITS[i][1]);
+            actual_eps = q_pert[i] - q_now[i];
+            if actual_eps.abs() < 1e-14 {
+                continue;
+            }
         }
         chain
-            .set_joint_positions(&q_plus)
+            .set_joint_positions(&q_pert)
             .map_err(|e| anyhow!("jac perturb {i}: {e}"))?;
-        let (task_plus, _, _) = task_and_residual(chain, target, up_axis);
-        // Restore
+        let (task_pert, _, _) = task_and_residual(chain, target, up_axis);
         chain
             .set_joint_positions(q_now)
             .map_err(|e| anyhow!("jac restore {i}: {e}"))?;
 
         for r in 0..n {
-            j[(r, i)] = (task_plus[r] - task0[r]) / actual_eps;
+            j[(r, i)] = (task_pert[r] - task0[r]) / actual_eps;
         }
     }
     Ok(j)
@@ -280,15 +284,25 @@ pub fn ik_pos(
             .map_err(|e| anyhow!("IK apply: {e}"))?;
     }
 
-    // Final convergence check
+    // Final convergence check — position AND axis (when constrained)
     chain.update_transforms();
-    let p = chain.end_transform().translation.vector;
+    let iso = chain.end_transform();
+    let p = iso.translation.vector;
     let [tx, ty, tz] = target;
     let err = ((tx - p.x).powi(2) + (ty - p.y).powi(2) + (tz - p.z).powi(2)).sqrt();
     if err > 5e-3 {
         bail!(
             "IK not converged: pos_err={err:.4} m at ({tx:.3},{ty:.3},{tz:.3})"
         );
+    }
+    if let Some(ax) = up_axis {
+        let a = iso.rotation * ax.local_vec();
+        let axis_err = (a.x.powi(2) + a.y.powi(2)).sqrt();
+        if axis_err > 0.05 {
+            bail!(
+                "IK axis not converged: axis_err={axis_err:.4} (pos_err={err:.4} m) at ({tx:.3},{ty:.3},{tz:.3})"
+            );
+        }
     }
 
     Ok(q)
@@ -347,7 +361,14 @@ pub fn base_delta_to_cmd_vel(
     let sin_th = base_theta.sin();
     let forward = cos_th * dx + sin_th * dy;
     let lateral = -sin_th * dx + cos_th * dy;
-    let angular_z = dtheta + lateral.atan2(forward.max(0.01));
+    // Use atan2 with the true forward magnitude (not clamped positive) so
+    // backward-ish displacements produce the correct heading correction.
+    let heading_adj = if forward.abs() < 1e-6 && lateral.abs() < 1e-6 {
+        0.0
+    } else {
+        lateral.atan2(forward)
+    };
+    let angular_z = dtheta + heading_adj;
 
     let linear_x = (forward / time_horizon_s).clamp(-0.35, 0.35);
     let angular_z = (angular_z / time_horizon_s).clamp(-1.2, 1.2);
@@ -474,10 +495,16 @@ pub fn ik_whole_body(
         chain.set_joint_positions(&q).map_err(|e| anyhow!("WB apply: {e}"))?;
     }
 
-    // Final convergence check
-    let (_, _, pos_err) = world_task(&chain, db, base_pose, target_world, up_axis);
+    // Final convergence check — position AND axis (when constrained)
+    let (_, e_final, pos_err) = world_task(&chain, db, base_pose, target_world, up_axis);
     if pos_err > 5e-3 {
         bail!("WB IK not converged: pos_err={pos_err:.4} m");
+    }
+    if up_axis.is_some() {
+        let axis_err = (e_final[3].powi(2) + e_final[4].powi(2)).sqrt();
+        if axis_err > 0.05 {
+            bail!("WB IK axis not converged: axis_err={axis_err:.4} (pos_err={pos_err:.4} m)");
+        }
     }
     Ok(WholeBodySolution { arm_joints: q, base_delta: db })
 }

@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::connect_async;
 use tracing::{debug, error, info, warn};
@@ -205,6 +205,7 @@ enum SkillsRequest {
     ///
     /// Reply: `{ "id": "…", "ok": true }` unless the rosbridge channel is closed
     /// (`"ok": false`, `"error": "robot channel closed"`).
+    #[serde(rename = "estop")]
     EStop { id: String },
 }
 
@@ -430,6 +431,10 @@ fn handle_ws_text(
     t: &str,
     broadcast_tx: &broadcast::Sender<String>,
     image_tx: &broadcast::Sender<String>,
+    joints_watch: &watch::Sender<String>,
+    pose_watch: &watch::Sender<String>,
+    odom_watch: &watch::Sender<String>,
+    map_watch: &watch::Sender<String>,
     fragments: &mut HashMap<String, fragment::FragmentBuffer>,
     pending: &PendingReplies,
     skills_cache: &SkillsSnapshot,
@@ -439,6 +444,7 @@ fn handle_ws_text(
     let mut text = t.to_string();
     loop {
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            warn!("rosbridge: invalid JSON ({} bytes), dropping", text.len());
             return;
         };
 
@@ -501,13 +507,19 @@ fn handle_ws_text(
                         }
                     }
                 }
+                let channel = channel_for_topic(cfg, topic);
+                if channel == "transcript" {
+                    let text = msg.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                    info!("[CHAT_IN] 🎤 \"{text}\"");
+                }
                 let line = wrap_telemetry(cfg, topic.to_string(), msg);
-                // Route image topics to the tiny-capacity image channel so stale
-                // frames are dropped immediately when any client falls behind.
-                if cfg.topic_images.iter().any(|t| t == topic) {
-                    let _ = image_tx.send(line);
-                } else {
-                    let _ = broadcast_tx.send(line);
+                match channel {
+                    "image" => { let _ = image_tx.send(line); }
+                    "joints" => { let _ = joints_watch.send(line); }
+                    "pose" => { let _ = pose_watch.send(line); }
+                    "odom" => { let _ = odom_watch.send(line); }
+                    "map" => { let _ = map_watch.send(line); }
+                    _ => { let _ = broadcast_tx.send(line); }
                 }
                 return;
             }
@@ -670,6 +682,10 @@ async fn robot_connection_loop(
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     broadcast_tx: broadcast::Sender<String>,
     image_tx: broadcast::Sender<String>,
+    joints_watch: watch::Sender<String>,
+    pose_watch: watch::Sender<String>,
+    odom_watch: watch::Sender<String>,
+    map_watch: watch::Sender<String>,
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
     self_active_arm: Arc<AtomicBool>,
@@ -699,6 +715,7 @@ async fn robot_connection_loop(
     let map_cache2 = map_cache.clone();
     let pose_cache2 = pose_cache.clone();
     let mut ros_fragments: HashMap<String, fragment::FragmentBuffer> = HashMap::new();
+    let mut drive_warn_throttle = std::time::Instant::now() - std::time::Duration::from_secs(60);
 
     // In-process IK solver — no external Python node required.
     kinematics::log_rest_pose();
@@ -708,11 +725,11 @@ async fn robot_connection_loop(
             m = read.next() => {
                 match m {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                        handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                        handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
                         if let Ok(s) = String::from_utf8(b.to_vec()) {
-                            handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                            handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
@@ -927,10 +944,16 @@ async fn robot_connection_loop(
 
                                 match (map_val, pose_val) {
                                     (None, _) => {
-                                        warn!("drive_to_target: no map available — is /map publishing?");
+                                        if drive_warn_throttle.elapsed() >= std::time::Duration::from_secs(10) {
+                                            warn!("drive_to_target: no map available — is /map publishing?");
+                                            drive_warn_throttle = std::time::Instant::now();
+                                        }
                                     }
                                     (_, None) => {
-                                        warn!("drive_to_target: no pose available — is amcl_pose configured?");
+                                        if drive_warn_throttle.elapsed() >= std::time::Duration::from_secs(10) {
+                                            warn!("drive_to_target: no pose available — is amcl_pose configured?");
+                                            drive_warn_throttle = std::time::Instant::now();
+                                        }
                                     }
                                     (Some(map_val), Some(pose)) => {
                                         // Robot radius 0.25 m — inflates walls in the planner
@@ -1149,6 +1172,10 @@ async fn handle_ipc_client(
     mut broadcast_rx: broadcast::Receiver<String>,
     mut image_rx: broadcast::Receiver<String>,
     mut audio_rx: broadcast::Receiver<String>,
+    mut joints_rx: watch::Receiver<String>,
+    mut pose_rx: watch::Receiver<String>,
+    mut odom_rx: watch::Receiver<String>,
+    mut map_rx: watch::Receiver<String>,
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     audio_tx: broadcast::Sender<String>,
 ) {
@@ -1194,6 +1221,23 @@ async fn handle_ipc_client(
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
+            }
+            // Watch channels: always deliver only the latest value — no FIFO backlog.
+            Ok(()) = joints_rx.changed() => {
+                let msg = joints_rx.borrow_and_update().clone();
+                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+            }
+            Ok(()) = pose_rx.changed() => {
+                let msg = pose_rx.borrow_and_update().clone();
+                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+            }
+            Ok(()) = odom_rx.changed() => {
+                let msg = odom_rx.borrow_and_update().clone();
+                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
+            }
+            Ok(()) = map_rx.changed() => {
+                let msg = map_rx.borrow_and_update().clone();
+                if !msg.is_empty() && w.write_all(msg.as_bytes()).await.is_err() { break; }
             }
             r = reader.read_line(&mut line) => {
                 match r {
@@ -1710,11 +1754,17 @@ async fn main() -> Result<()> {
     let pose_cache: PoseCache = Arc::new(Mutex::new(None));
     let drive_handle: DriveHandle = Arc::new(Mutex::new(None));
 
-    // Telemetry channel: joints, map, pose, skills — moderate capacity, ordered delivery.
+    // Telemetry channel: skills, nav events, etc. — moderate capacity, ordered delivery.
     let (broadcast_tx, _) = broadcast::channel::<String>(128);
     // Image channel: tiny capacity so stale camera frames are dropped immediately
     // if a client falls behind, instead of building up a queue of old JPEG blobs.
     let (image_tx, _) = broadcast::channel::<String>(8);
+    // Watch channels for high-rate "latest matters" topics: consumers always see
+    // the most recent value, never queue stale intermediate samples.
+    let (joints_watch_tx, _) = watch::channel::<String>(String::new());
+    let (pose_watch_tx, _) = watch::channel::<String>(String::new());
+    let (odom_watch_tx, _) = watch::channel::<String>(String::new());
+    let (map_watch_tx, _) = watch::channel::<String>(String::new());
     // Audio channel: ~10 s of 20 ms chunks at 24 kHz.  Lagged consumers simply
     // miss old chunks — brain-rot maintains its own ring buffer anyway.
     let (audio_tx, _) = broadcast::channel::<String>(512);
@@ -1758,6 +1808,10 @@ async fn main() -> Result<()> {
     let cfg_robot = cfg.clone();
     let bcast_robot = broadcast_tx.clone();
     let img_robot = image_tx.clone();
+    let joints_w_robot = joints_watch_tx.clone();
+    let pose_w_robot = pose_watch_tx.clone();
+    let odom_w_robot = odom_watch_tx.clone();
+    let map_w_robot = map_watch_tx.clone();
     let pend_robot = pending.clone();
     let cache_robot = skills_cache.clone();
     let sa_robot = self_active_arm.clone();
@@ -1774,6 +1828,10 @@ async fn main() -> Result<()> {
                 ws_tx_robot.clone(),
                 bcast_robot.clone(),
                 img_robot.clone(),
+                joints_w_robot.clone(),
+                pose_w_robot.clone(),
+                odom_w_robot.clone(),
+                map_w_robot.clone(),
                 pend_robot.clone(),
                 cache_robot.clone(),
                 sa_robot.clone(),
@@ -1786,6 +1844,16 @@ async fn main() -> Result<()> {
             {
                 Ok(()) => warn!("robot connection loop ended, reconnecting in 2s"),
                 Err(e) => error!("robot connection error: {e:?}; reconnecting in 2s"),
+            }
+            // Drain any stale commands queued while disconnected so they are
+            // not replayed on the next connection (safety: old cmd_vel /
+            // arm_joint_state must never execute after a reconnect).
+            let mut drained = 0usize;
+            while ws_rx.try_recv().is_ok() {
+                drained += 1;
+            }
+            if drained > 0 {
+                warn!("discarded {drained} stale IPC command(s) queued during disconnect");
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
@@ -1811,6 +1879,10 @@ async fn main() -> Result<()> {
     let broadcast_tx2 = broadcast_tx.clone();
     let image_tx2 = image_tx.clone();
     let audio_tx2 = audio_tx.clone();
+    let joints_w2 = joints_watch_tx.clone();
+    let pose_w2 = pose_watch_tx.clone();
+    let odom_w2 = odom_watch_tx.clone();
+    let map_w2 = map_watch_tx.clone();
     let ws_tx2 = ws_tx.clone();
     tokio::spawn(async move {
         loop {
@@ -1820,9 +1892,13 @@ async fn main() -> Result<()> {
                     let rx = broadcast_tx2.subscribe();
                     let img_rx = image_tx2.subscribe();
                     let aud_rx = audio_tx2.subscribe();
+                    let j_rx = joints_w2.subscribe();
+                    let p_rx = pose_w2.subscribe();
+                    let o_rx = odom_w2.subscribe();
+                    let m_rx = map_w2.subscribe();
                     let tx = ws_tx2.clone();
                     let aud_tx = audio_tx2.clone();
-                    tokio::spawn(handle_ipc_client(stream, rx, img_rx, aud_rx, tx, aud_tx));
+                    tokio::spawn(handle_ipc_client(stream, rx, img_rx, aud_rx, j_rx, p_rx, o_rx, m_rx, tx, aud_tx));
                 }
                 Err(e) => {
                     error!("accept error: {e}");

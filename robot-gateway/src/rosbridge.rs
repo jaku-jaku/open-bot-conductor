@@ -8,6 +8,7 @@ pub fn subscribe(id: impl Into<String>, topic: &str, msg_type: &str) -> Value {
         "id": id.into(),
         "topic": topic,
         "type": msg_type,
+        "queue_length": 1,
     })
 }
 

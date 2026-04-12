@@ -230,6 +230,11 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     scene.add(ground);
     scene.add(new THREE.GridHelper(4, 40, 0x22223a, 0x1a1a2c));
 
+    // Body-frame group: contains robot mesh + all overlays in robot body frame.
+    // Rotated by yaw so the robot visually faces its heading on the north-up map.
+    const bodyGroup = new THREE.Group();
+    scene.add(bodyGroup);
+
     // ── Obstacle map overlay ──────────────────────────────────────────────
     // A robot-centred plane textured with a sampled slice of the OccupancyGrid.
     // Free cells → transparent, obstacles → orange/red heatmap, unknown → dim.
@@ -346,7 +351,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       new THREE.LineBasicMaterial({ color: 0x2244cc, transparent: true, opacity: 0.25 }),
     );
     wsEdges.position.set(wsCx, wsCy, wsCz);
-    scene.add(wsEdges);
+    bodyGroup.add(wsEdges);
 
     // ── EE target sphere ─────────────────────────────────────────────────
     const eeGeom = new THREE.SphereGeometry(0.022, 20, 14);
@@ -358,7 +363,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     });
     const eeSphere = new THREE.Mesh(eeGeom, eeMat);
     eeSphere.castShadow = false;
-    scene.add(eeSphere);
+    bodyGroup.add(eeSphere);
 
     // Halo ring (child of sphere, always faces camera in tick)
     const haloGeo = new THREE.RingGeometry(0.030, 0.038, 36);
@@ -369,7 +374,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       opacity: 0.45,
     });
     const haloMesh = new THREE.Mesh(haloGeo, haloMat);
-    scene.add(haloMesh); // separate so we can billboard it
+    bodyGroup.add(haloMesh);
 
     // ── EE orientation gizmo (3 axes at sphere position) ─────────────────
     const AXIS_LEN = 0.07;
@@ -380,7 +385,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     gizmo.add(mkAxis(new THREE.Vector3(1, 0, 0), 0xff3333)); // Three.js +X = URDF forward
     gizmo.add(mkAxis(new THREE.Vector3(0, 1, 0), 0x33ff66)); // Three.js +Y = URDF up
     gizmo.add(mkAxis(new THREE.Vector3(0, 0, -1), 0x3388ff)); // Three.js -Z = URDF left
-    scene.add(gizmo);
+    bodyGroup.add(gizmo);
 
     // Frame quaternion: robot.rotation.x = -π/2 → Q_FRAME
     const Q_FRAME = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
@@ -400,7 +405,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     const baseDisk = new THREE.Mesh(baseDiskGeo, baseDiskMat);
     baseDisk.position.y = 0.006; // just above ground
     baseDisk.visible = false;
-    scene.add(baseDisk);
+    bodyGroup.add(baseDisk);
 
     // Arrow from origin to base target
     const baseArrow = new THREE.ArrowHelper(
@@ -408,7 +413,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       0xaa44ff, 0.08, 0.04,
     );
     baseArrow.visible = false;
-    scene.add(baseArrow);
+    bodyGroup.add(baseArrow);
 
     // Halo ring around the base target disk
     const baseHaloGeo = new THREE.RingGeometry(0.14, 0.18, 36);
@@ -419,7 +424,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     baseHaloMesh.rotation.x = -Math.PI / 2;
     baseHaloMesh.position.y = 0.008;
     baseHaloMesh.visible = false;
-    scene.add(baseHaloMesh);
+    bodyGroup.add(baseHaloMesh);
 
     // Downward-pointing pin arrow above the disk — signals "goal here"
     // Arrow starts 42 cm above ground (y=0.42) and points down; tip lands at y≈0.14
@@ -433,7 +438,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       0.055,
     );
     basePinArrow.visible = false;
-    scene.add(basePinArrow);
+    bodyGroup.add(basePinArrow);
 
     // ── Planned trajectory (nav_path from robot-gateway) ─────────────────
     // Speed-colored line + points + pure-pursuit lookahead ring.
@@ -498,23 +503,19 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     let lastNavPoseY = Number.NaN;
     let lastNavPoseYaw = Number.NaN;
 
-    /** Transform world-frame waypoints to Three.js robot-body-frame at given pose. */
+    /** Transform world-frame waypoints to Three.js world-centred coords (north-up). */
     function waypointsToThree(
       wps: NavWaypoint[],
       poseX: number,
       poseY: number,
-      poseYaw: number,
     ): { pts: THREE.Vector3[]; speeds: number[] } {
-      const cos = Math.cos(poseYaw);
-      const sin = Math.sin(poseYaw);
       const pts: THREE.Vector3[] = [];
       const speeds: number[] = [];
       for (const wp of wps) {
         const dx = wp.x - poseX;
         const dy = wp.y - poseY;
-        const fwd  =  cos * dx + sin * dy;
-        const left = -sin * dx + cos * dy;
-        pts.push(new THREE.Vector3(fwd, 0.012, -left));
+        // ROS (x=east, y=north) → Three.js (x=east, y=up, z=-north)
+        pts.push(new THREE.Vector3(dx, 0.012, -dy));
         speeds.push(wp.speed ?? 0);
       }
       return { pts, speeds };
@@ -579,7 +580,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
             obj.receiveShadow = true;
           }
         });
-        scene.add(robot);
+        bodyGroup.add(robot);
       })
       .catch((err) => console.error("MauriceRobotViewer: URDF load failed", err));
 
@@ -610,9 +611,11 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
         isDragging = true;
         controls.enabled = false;
         renderer.domElement.setPointerCapture(e.pointerId);
+        const eeWorldPos = new THREE.Vector3();
+        eeSphere.getWorldPosition(eeWorldPos);
         dragPlane.setFromNormalAndCoplanarPoint(
           camera.getWorldDirection(new THREE.Vector3()).negate(),
-          eeSphere.position.clone(),
+          eeWorldPos,
         );
         e.preventDefault();
         return;
@@ -625,9 +628,10 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
           isDraggingBase = true;
           controls.enabled = false;
           renderer.domElement.setPointerCapture(e.pointerId);
-          // Drag on the ground plane (y=0)
+          const bdWorldPos = new THREE.Vector3();
+          baseDisk.getWorldPosition(bdWorldPos);
           dragPlane.setFromNormalAndCoplanarPoint(
-            new THREE.Vector3(0, 1, 0), baseDisk.position.clone(),
+            new THREE.Vector3(0, 1, 0), bdWorldPos,
           );
           e.preventDefault();
           return;
@@ -651,7 +655,8 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       if (!raycaster.ray.intersectPlane(dragPlane, dragPoint)) return;
 
       if (isDragging) {
-        const [ux, uy, uz] = threeToUrdf(dragPoint.x, dragPoint.y, dragPoint.z);
+        const localPt = bodyGroup.worldToLocal(dragPoint.clone());
+        const [ux, uy, uz] = threeToUrdf(localPt.x, localPt.y, localPt.z);
         const [cx, cy, cz] = clampWorkspace(ux, uy, uz);
         eeSphere.position.copy(urdfToThree(cx, cy, cz));
         const now = Date.now();
@@ -662,10 +667,9 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       }
 
       if (isDraggingBase) {
-        // dragPoint is on the ground (y≈0 in Three.js = ground)
-        // Three.js x=fwd, z=-left in robot body frame (same as URDF x, y)
-        const fwd  =  dragPoint.x;
-        const left = -dragPoint.z;
+        const localPt = bodyGroup.worldToLocal(dragPoint.clone());
+        const fwd  =  localPt.x;
+        const left = -localPt.z;
         baseDisk.position.set(fwd, 0.006, -left);
         baseHaloMesh.position.set(fwd, 0.008, -left);
         basePinArrow.position.set(fwd, PIN_Y, -left);
@@ -731,10 +735,12 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
         const qUrdf = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.5, 0, "XYZ"));
         gizmo.quaternion.copy(Q_FRAME.clone().multiply(qUrdf));
 
-        // Billboard halo: keep it flat facing camera
+        // Billboard halo: face camera, compensating for bodyGroup rotation
         haloMesh.position.copy(eeSphere.position);
         camera.getWorldDirection(_haloUp);
-        haloMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), _haloUp);
+        const _worldBillboard = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), _haloUp);
+        const _parentInv = bodyGroup.quaternion.clone().invert();
+        haloMesh.quaternion.copy(_parentInv.multiply(_worldBillboard));
       }
 
       // ── Obstacle map overlay update ──────────────────────────────────────
@@ -744,12 +750,10 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
       const robotY = pose?.worldY ?? 0;
       const robotYaw = pose?.yaw ?? 0;
 
+      // Rotate body-frame group so the robot mesh visually faces its heading
+      bodyGroup.rotation.y = robotYaw;
+
       if (mapMsg) {
-        // ── Rotation tracks yaw every frame — no rebuild needed ──────────
-        // Euler XYZ order: Ry(-yaw) * Rx(-π/2).
-        // This orients the plane so world-north (py=0 in texture) appears in
-        // the robot's current forward direction.
-        mapPlane.rotation.set(-Math.PI / 2, -robotYaw, 0, "YXZ");
 
         // Rebuild texture when map data changes or robot moves / rotates enough
         const mapChanged = mapMsg !== lastMapMsg;
@@ -778,10 +782,8 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
 
                 for (let py = 0; py < MAP_TEX_SIZE; py++) {
                   for (let px = 0; px < MAP_TEX_SIZE; px++) {
-                    // World-frame sampling: texture is always north-up.
-                    // py=0 = world north (robotY + VIEW_RADIUS), px=0 = west.
-                    // The plane rotation (Ry(-yaw)) then tilts the displayed
-                    // plane so world-north faces the robot's heading direction.
+                    // North-up sampling centred on robot position.
+                    // py=0 = world north, px=0 = west.
                     const wu = robotX + (px / MAP_TEX_SIZE - 0.5) * 2 * MAP_VIEW_RADIUS;
                     const wv = robotY + (0.5 - py / MAP_TEX_SIZE) * 2 * MAP_VIEW_RADIUS;
 
@@ -883,7 +885,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
         lastNavPoseYaw = navPYaw;
 
         if (navPath && navPath.length >= 2 && navPose) {
-          const { pts, speeds } = waypointsToThree(navPath, navPX, navPY, navPYaw);
+          const { pts, speeds } = waypointsToThree(navPath, navPX, navPY);
           rebuildNavGeometry(pts, speeds);
           navLine.visible = true;
           navGlow.visible = true;

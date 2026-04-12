@@ -3360,57 +3360,47 @@ html, body, #root {
   color: #cc66ff !important;
 }
 
-/* ── Speech bubble overlay in 3D viewer ──────────────────────────────────── */
-.speech-bubble-overlay {
+/* ── Transcript subtitle overlay (center-bottom of 3D viewer) ────────────── */
+.transcript-subtitle-overlay {
   position: absolute;
-  bottom: 2.8rem;
+  bottom: 1.2rem;
   left: 50%;
   transform: translateX(-50%);
   z-index: 30;
   pointer-events: none;
-  animation: speech-bubble-in 0.25s ease-out, speech-bubble-out 0.5s ease-in 5.5s forwards;
-}
-@keyframes speech-bubble-in {
-  from { opacity: 0; transform: translateX(-50%) translateY(8px); }
-  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
-}
-@keyframes speech-bubble-out {
-  from { opacity: 1; }
-  to   { opacity: 0; }
-}
-.speech-bubble {
   display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  max-width: 26rem;
-  background: rgba(14, 12, 26, 0.88);
-  border: 1px solid rgba(120, 90, 220, 0.55);
-  border-radius: 1.2rem 1.2rem 1.2rem 0.25rem;
-  padding: 0.55rem 0.9rem;
-  box-shadow: 0 4px 18px rgba(0,0,0,0.55), 0 0 0 1px rgba(120,90,220,0.18);
-  backdrop-filter: blur(6px);
+  flex-direction: column;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 80%;
+  width: max-content;
 }
-.speech-bubble::after {
-  content: "";
-  position: absolute;
-  bottom: -0.55rem;
-  left: 1.1rem;
-  border-width: 0.55rem 0.5rem 0;
-  border-style: solid;
-  border-color: rgba(14, 12, 26, 0.88) transparent transparent;
-}
-.speech-bubble__icon {
-  font-size: 0.95rem;
-  line-height: 1.5;
-  flex-shrink: 0;
-  opacity: 0.7;
-}
-.speech-bubble__text {
-  font-size: 0.88rem;
-  line-height: 1.5;
-  color: #ddd8ff;
+.transcript-subtitle-line {
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: rgba(200, 195, 230, 0.55);
   font-family: inherit;
+  text-align: center;
+  padding: 0.25rem 0.8rem;
+  background: rgba(10, 8, 20, 0.7);
+  border-radius: 0.5rem;
+  backdrop-filter: blur(8px);
   word-break: break-word;
+  max-width: 32rem;
+  transition: opacity 0.3s ease, color 0.3s ease;
+}
+.transcript-subtitle-line--latest {
+  font-size: 0.95rem;
+  color: #e0dcff;
+  background: rgba(14, 12, 26, 0.88);
+  border: 1px solid rgba(120, 90, 220, 0.4);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+  padding: 0.35rem 1rem;
+  animation: subtitle-fade-in 0.25s ease-out;
+}
+@keyframes subtitle-fade-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
 }
 
 /* ── Mapping & Navigation panel ─────────────────────────────────────────── */
