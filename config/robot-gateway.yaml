@@ -4,6 +4,8 @@
 robot_ws_url: ws://127.0.0.1:9090
 
 # Local TCP IPC: NDJSON lines. conductor-ui connects to these host:ports.
+# Arm: `{"op":"arm_joint_state","position":[...]}` is applied only after
+# `{"op":"self_active_arm","enabled":true}` (Conductor “Self active arm” toggle).
 ipc:
   # Telemetry + fire-and-forget commands (cmd_vel, arm_joint_state); server pushes ros topics as NDJSON.
   telemetry: "127.0.0.1:9842"
@@ -23,3 +25,5 @@ topics:
   amcl_pose: /amcl_pose
   # brain_messages/AvailableSkills — cached for the skills IPC port.
   available_skills: /brain/available_skills
+  # std_msgs/String — brain_client TTS subscription (telemetry IPC: op brain_tts).
+  brain_tts: /brain/tts

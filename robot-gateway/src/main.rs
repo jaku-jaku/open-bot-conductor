@@ -4,6 +4,7 @@ mod rosbridge;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -49,6 +50,14 @@ enum IpcCommand {
     },
     ArmJointState {
         position: Vec<f64>,
+    },
+    /// Publish `std_msgs/String` to the configured brain TTS topic (default `/brain/tts`).
+    BrainTts {
+        text: String,
+    },
+    /// When false, `arm_joint_state` from IPC is ignored (safety for autonomous / brain-rot).
+    SelfActiveArm {
+        enabled: bool,
     },
 }
 
@@ -184,6 +193,11 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
         &cfg.topic_arm_commands,
         rosbridge::MSG_JOINT_STATE
     ));
+    send!(rosbridge::advertise(
+        "adv_brain_tts",
+        &cfg.topic_brain_tts,
+        rosbridge::MSG_STRING
+    ));
 
     Ok(())
 }
@@ -277,6 +291,21 @@ async fn write_cmd_vel(write: &mut WsWrite, cfg: &GatewayConfig, linear_x: f64, 
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+async fn write_brain_tts(write: &mut WsWrite, cfg: &GatewayConfig, text: String) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+    let msg = json!({ "data": text });
+    let p = rosbridge::publish(
+        format!("p{}", uuid::Uuid::new_v4()),
+        &cfg.topic_brain_tts,
+        msg,
+    );
+    let s = serde_json::to_string(&p)?;
+    write
+        .send(Message::Text(s.into()))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 async fn write_arm_joints(write: &mut WsWrite, cfg: &GatewayConfig, position: Vec<f64>) -> Result<()> {
     use tokio_tungstenite::tungstenite::Message;
     let names: Vec<String> = (1..=position.len())
@@ -310,6 +339,7 @@ async fn robot_connection_loop(
     broadcast_tx: broadcast::Sender<String>,
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
+    self_active_arm: Arc<AtomicBool>,
 ) -> Result<()> {
     let url = cfg.robot_ws_url.clone();
     let (ws, _) = connect_async(&url)
@@ -369,8 +399,27 @@ async fn robot_connection_loop(
                                 }
                             }
                             Ok(IpcCommand::ArmJointState { position }) => {
+                                if !self_active_arm.load(Ordering::Relaxed) {
+                                    continue;
+                                }
                                 if let Err(e) = write_arm_joints(&mut write, &cfg, position).await {
                                     error!("write arm: {e}");
+                                }
+                            }
+                            Ok(IpcCommand::SelfActiveArm { enabled }) => {
+                                self_active_arm.store(enabled, Ordering::Relaxed);
+                                info!("IPC self_active_arm = {enabled} (arm_joint_state from IPC {})", if enabled { "applied" } else { "blocked" });
+                            }
+                            Ok(IpcCommand::BrainTts { text }) => {
+                                let preview: String = text.chars().take(80).collect();
+                                info!(
+                                    "IPC brain_tts -> {} ({} chars): {:?}",
+                                    cfg.topic_brain_tts,
+                                    text.len(),
+                                    preview
+                                );
+                                if let Err(e) = write_brain_tts(&mut write, &cfg, text).await {
+                                    error!("write brain_tts: {e}");
                                 }
                             }
                             Err(e) => warn!("bad IPC command JSON: {e}"),
@@ -617,10 +666,13 @@ async fn main() -> Result<()> {
     let (broadcast_tx, _) = broadcast::channel::<String>(512);
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<GatewayToRobot>();
 
+    let self_active_arm = Arc::new(AtomicBool::new(false));
+
     let cfg_robot = cfg.clone();
     let bcast_robot = broadcast_tx.clone();
     let pend_robot = pending.clone();
     let cache_robot = skills_cache.clone();
+    let sa_robot = self_active_arm.clone();
     tokio::spawn(async move {
         loop {
             match robot_connection_loop(
@@ -629,6 +681,7 @@ async fn main() -> Result<()> {
                 bcast_robot.clone(),
                 pend_robot.clone(),
                 cache_robot.clone(),
+                sa_robot.clone(),
             )
             .await
             {

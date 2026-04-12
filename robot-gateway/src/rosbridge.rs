@@ -72,6 +72,7 @@ pub const MSG_OCCUPANCY_GRID: &str = "nav_msgs/msg/OccupancyGrid";
 pub const MSG_COMPRESSED_IMAGE: &str = "sensor_msgs/msg/CompressedImage";
 pub const MSG_POSE_WITH_COV: &str = "geometry_msgs/msg/PoseWithCovarianceStamped";
 pub const MSG_AVAILABLE_SKILLS: &str = "brain_messages/msg/AvailableSkills";
+pub const MSG_STRING: &str = "std_msgs/msg/String";
 
 /// [`rosapi`](https://github.com/RobotWebTools/rosbridge_suite) must be running next to `rosbridge_server`.
 pub const ROSAPI_SRV_TOPICS: &str = "/rosapi/topics";

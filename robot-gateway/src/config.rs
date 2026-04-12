@@ -38,6 +38,8 @@ pub struct GatewayConfig {
     pub topic_arm_commands: String,
     pub topic_amcl_pose: Option<String>,
     pub topic_available_skills: String,
+    /// `std_msgs/String` — innate-os `brain_client` subscribes as `/brain/tts`.
+    pub topic_brain_tts: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +64,7 @@ struct FileTopics {
     arm_commands: Option<String>,
     amcl_pose: Option<String>,
     available_skills: Option<String>,
+    brain_tts: Option<String>,
 }
 
 impl GatewayConfig {
@@ -80,6 +83,7 @@ impl GatewayConfig {
             topic_arm_commands: "/mars/arm/commands2".to_string(),
             topic_amcl_pose: None,
             topic_available_skills: "/brain/available_skills".to_string(),
+            topic_brain_tts: "/brain/tts".to_string(),
         }
     }
 
@@ -141,6 +145,9 @@ impl GatewayConfig {
                 if let Some(s) = t.available_skills {
                     cfg.topic_available_skills = s;
                 }
+                if let Some(s) = t.brain_tts {
+                    cfg.topic_brain_tts = s;
+                }
             }
         }
         cfg.apply_env_overrides();
@@ -195,6 +202,9 @@ impl GatewayConfig {
         }
         if let Ok(s) = std::env::var("ROBOT_TOPIC_AVAILABLE_SKILLS") {
             self.topic_available_skills = s;
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_BRAIN_TTS") {
+            self.topic_brain_tts = s;
         }
     }
 

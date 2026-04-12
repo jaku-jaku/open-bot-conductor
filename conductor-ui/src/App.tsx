@@ -187,6 +187,9 @@ export default function App() {
     effort: number[];
   } | null>(null);
   const [jointHistory, setJointHistory] = useState<JointSample[]>([]);
+  /** When false, joint charts are hidden and history is not accumulated (saves CPU). */
+  const [plottingEnabled, setPlottingEnabled] = useState(true);
+  const plottingEnabledRef = useRef(true);
   /** topic → image src (data: or blob:) */
   const [cameraFeeds, setCameraFeeds] = useState<Record<string, string>>({});
   /** topic → measured update rate (Hz), rolling window */
@@ -226,6 +229,27 @@ export default function App() {
   const [mapStatus, setMapStatus] = useState<string>(
     "Waiting for /map (nav stack must publish OccupancyGrid)…",
   );
+  /** Text published as std_msgs/String to `/brain/tts` (innate-os brain_client TTS). */
+  const [brainTtsText, setBrainTtsText] = useState("");
+  const [brainTtsStatus, setBrainTtsStatus] = useState<string | null>(null);
+
+  /** When true, robot-gateway applies IPC `arm_joint_state` (brain-rot / Conductor stream). */
+  const [selfActiveArm, setSelfActiveArm] = useState(() => {
+    try {
+      const v = localStorage.getItem("conductor_self_active_arm");
+      if (v === "1") return true;
+      if (v === "0") return false;
+    } catch {
+      /* ignore */
+    }
+    return false;
+  });
+  /** Optional high-rate echo of measured joints (disable when brain-rot commands arm targets). */
+  const [streamArmHold, setStreamArmHold] = useState(false);
+  const jointLiveRef = useRef(jointLive);
+  /** `brain-rot` control req-rep TCP (default <code className="mono">127.0.0.1:9844</code>). */
+  const [brainRotAddr, setBrainRotAddr] = useState("127.0.0.1:9844");
+  const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
 
   const revokeTopicBlob = useCallback((topic: string) => {
     const u = cameraBlobUrlsRef.current[topic];
@@ -244,6 +268,72 @@ export default function App() {
     setCameraHz({});
   }, [revokeTopicBlob]);
 
+  useEffect(() => {
+    plottingEnabledRef.current = plottingEnabled;
+  }, [plottingEnabled]);
+
+  useEffect(() => {
+    jointLiveRef.current = jointLive;
+  }, [jointLive]);
+
+  useEffect(() => {
+    if (!selfActiveArm) setStreamArmHold(false);
+  }, [selfActiveArm]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_self_active_arm", selfActiveArm ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [selfActiveArm]);
+
+  const sendSelfActiveArm = useCallback(async (enabled: boolean) => {
+    const line = JSON.stringify({ op: "self_active_arm", enabled });
+    try {
+      await invoke("gateway_send", { line });
+    } catch (e) {
+      setLastError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connected) return;
+    void sendSelfActiveArm(selfActiveArm);
+  }, [connected, selfActiveArm, sendSelfActiveArm]);
+
+  useEffect(() => {
+    if (!connected || !selfActiveArm || !streamArmHold) return;
+    const id = window.setInterval(() => {
+      const j = jointLiveRef.current;
+      if (!j || j.position.length < 6) return;
+      const line = JSON.stringify({
+        op: "arm_joint_state",
+        position: j.position.slice(0, 6),
+      });
+      void invoke("gateway_send", { line });
+    }, 50);
+    return () => clearInterval(id);
+  }, [connected, selfActiveArm, streamArmHold]);
+
+  const brainRotControl = useCallback(
+    async (payload: Record<string, unknown>) => {
+      setLastError(null);
+      const line = JSON.stringify(payload);
+      try {
+        const r = await invoke<string>("brain_rot_control", {
+          addr: brainRotAddr,
+          line,
+        });
+        setBrainRotReply(formatJsonMaybe(r));
+      } catch (e) {
+        setLastError(String(e));
+        setBrainRotReply(null);
+      }
+    },
+    [brainRotAddr],
+  );
+
   const sendCmdVel = useCallback(
     async (linearX: number, angularZ: number) => {
       const line = JSON.stringify({
@@ -259,6 +349,29 @@ export default function App() {
     },
     [],
   );
+
+  const sendBrainTts = useCallback(async () => {
+    const text = brainTtsText.trim();
+    if (!text) {
+      setLastError("Brain TTS: text is empty");
+      setBrainTtsStatus(null);
+      return;
+    }
+    const line = JSON.stringify({ op: "brain_tts", text });
+    setLastError(null);
+    try {
+      await invoke("gateway_send", { line });
+      setBrainTtsStatus(
+        "Queued to robot-gateway (telemetry IPC). If there is still no sound on the robot: " +
+          "ensure brain_client is running, robot-gateway points at the robot’s rosbridge " +
+          "(not only localhost), INNATE_PROXY_URL + INNATE_SERVICE_KEY are set on the robot, " +
+          "and speaker volume / aplay works. Check brain_client logs for TTS skipped / Cartesia errors.",
+      );
+    } catch (e) {
+      setLastError(String(e));
+      setBrainTtsStatus(null);
+    }
+  }, [brainTtsText]);
 
   useEffect(() => {
     let unlistenTelemetry: (() => void) | undefined;
@@ -282,16 +395,18 @@ export default function App() {
               velocity: vel,
               effort: eff,
             });
-            setJointHistory((h) => {
-              const sample: JointSample = {
-                t: Date.now(),
-                pos: [...pos],
-                vel: [...vel],
-                eff: [...eff],
-              };
-              const next = [...h, sample];
-              return next.length > 400 ? next.slice(-400) : next;
-            });
+            if (plottingEnabledRef.current) {
+              setJointHistory((h) => {
+                const sample: JointSample = {
+                  t: Date.now(),
+                  pos: [...pos],
+                  vel: [...vel],
+                  eff: [...eff],
+                };
+                const next = [...h, sample];
+                return next.length > 400 ? next.slice(-400) : next;
+              });
+            }
           }
           if (parsed.channel === "map" && parsed.msg && typeof parsed.msg === "object") {
             const canvas = mapCanvasRef.current;
@@ -622,6 +737,134 @@ export default function App() {
           {connected ? "Connected" : "Disconnected"}
         </span>
         {lastError && <span className="status bad">{lastError}</span>}
+      </div>
+
+      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
+        <h2>Self active arm (telemetry IPC)</h2>
+        <p
+          className="mono"
+          style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
+        >
+          When <strong>off</strong>, <code>robot-gateway</code> ignores <code>arm_joint_state</code> lines from
+          IPC (e.g. <code>brain-rot</code>). Turn <strong>on</strong> to allow autonomous / streamed arm
+          commands. Optional <strong>joint hold stream</strong> re-publishes measured joints at ~20&nbsp;Hz —
+          turn it off if <code>brain-rot</code> is sending targets so streams do not fight.
+        </p>
+        <div className="row" style={{ alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: "0.35rem", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={selfActiveArm}
+              disabled={!connected}
+              onChange={(e) => setSelfActiveArm(e.target.checked)}
+            />
+            Enable self active arm (apply IPC <code>arm_joint_state</code>)
+          </label>
+          <span className={`status ${selfActiveArm ? "ok" : "bad"}`}>
+            {selfActiveArm ? "IPC arm ON" : "IPC arm blocked"}
+          </span>
+        </div>
+        <div className="row" style={{ alignItems: "center", marginTop: "0.5rem", flexWrap: "wrap", gap: "0.75rem" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: "0.35rem", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={streamArmHold}
+              disabled={!connected || !selfActiveArm}
+              onChange={(e) => setStreamArmHold(e.target.checked)}
+            />
+            Stream joint hold (~20&nbsp;Hz, measured → gateway)
+          </label>
+        </div>
+      </div>
+
+      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
+        <h2>brain-rot control (req-rep TCP)</h2>
+        <p
+          className="mono"
+          style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
+        >
+          Separate from robot-gateway. Run <code>brain-rot</code> with{" "}
+          <code>BRAIN_ROT_CONTROL_BIND</code> (default <code>127.0.0.1:9844</code>). One JSON line in, one line
+          out: <code>ping</code>, <code>get_status</code>, <code>set_paused</code> (pauses Gemini + IPC
+          dispatch).
+        </p>
+        <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: "0.5rem" }}>
+          <label>
+            Control (host:port)
+            <input
+              type="text"
+              value={brainRotAddr}
+              onChange={(e) => setBrainRotAddr(e.target.value)}
+              placeholder="127.0.0.1:9844"
+            />
+          </label>
+          <button type="button" onClick={() => void brainRotControl({ op: "ping" })}>
+            Ping
+          </button>
+          <button type="button" onClick={() => void brainRotControl({ op: "get_status" })}>
+            Status
+          </button>
+          <button type="button" onClick={() => void brainRotControl({ op: "set_paused", paused: true })}>
+            Pause
+          </button>
+          <button type="button" onClick={() => void brainRotControl({ op: "set_paused", paused: false })}>
+            Resume
+          </button>
+        </div>
+        {brainRotReply && (
+          <pre
+            className="mono"
+            style={{
+              fontSize: "0.72rem",
+              color: "#a8a8c8",
+              margin: "0.75rem 0 0",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {brainRotReply}
+          </pre>
+        )}
+      </div>
+
+      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
+        <h2>Brain TTS (telemetry IPC)</h2>
+        <p
+          className="mono"
+          style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
+        >
+          Publishes <code>std_msgs/String</code> to <code>/brain/tts</code> (override in{" "}
+          <code>config/robot-gateway.yaml</code> → <code>topics.brain_tts</code>). Uses the same{" "}
+          <code>gateway_send</code> channel as <code>cmd_vel</code>. On the robot, <code>brain_client</code>{" "}
+          turns this into Cartesia TTS via the Innate proxy — it is not local audio. You need{" "}
+          <code>INNATE_PROXY_URL</code> and <code>INNATE_SERVICE_KEY</code> in the environment where{" "}
+          <code>brain_client</code> runs (see <code>innate-os/.env.template</code>), and{" "}
+          <code>robot_ws_url</code> in the gateway must point at the rosbridge on the machine that runs{" "}
+          <code>brain_client</code> (often the Jetson), not only your laptop.
+        </p>
+        <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: "0.5rem" }}>
+          <label style={{ flex: 1, minWidth: "12rem" }}>
+            Spoken text
+            <input
+              type="text"
+              value={brainTtsText}
+              onChange={(e) => setBrainTtsText(e.target.value)}
+              placeholder="Hello from Conductor"
+              disabled={!connected}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void sendBrainTts();
+              }}
+            />
+          </label>
+          <button type="button" disabled={!connected} onClick={() => void sendBrainTts()}>
+            Send to /brain/tts
+          </button>
+        </div>
+        {brainTtsStatus && (
+          <p className="mono" style={{ fontSize: "0.72rem", color: "#8a8aaa", margin: "0.5rem 0 0" }}>
+            {brainTtsStatus}
+          </p>
+        )}
       </div>
 
       <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
@@ -1061,7 +1304,8 @@ export default function App() {
                 <code>/nav/current_mode</code>
               </li>
               <li>
-                <strong>Brain / cloud:</strong> separate WebSocket to agent (not this bridge)
+                <strong>Brain / cloud:</strong> separate WebSocket to agent (not this bridge); TTS
+                via <code>/brain/tts</code> from this UI when gateway advertises that topic
               </li>
             </ul>
             <p style={{ margin: "0.5rem 0 0", color: "#666" }}>
@@ -1155,7 +1399,28 @@ export default function App() {
         </div>
 
         <div className="panel panel-wide">
-          <h2>Joint history</h2>
+          <div
+            className="row"
+            style={{
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: "0.35rem",
+            }}
+          >
+            <h2 style={{ margin: 0 }}>Joint history</h2>
+            <button
+              type="button"
+              className={plottingEnabled ? "secondary" : undefined}
+              onClick={() => {
+                setPlottingEnabled((on) => {
+                  if (on) setJointHistory([]);
+                  return !on;
+                });
+              }}
+            >
+              {plottingEnabled ? "Disable plotting" : "Enable plotting"}
+            </button>
+          </div>
           <p
             className="mono"
             style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
@@ -1163,8 +1428,20 @@ export default function App() {
             Last 400 samples from <code>/mars/arm/state</code> (or your{" "}
             <code>ROBOT_TOPIC_JOINTS</code> topic). Velocity/effort are flat if the driver
             publishes zeros or empty arrays.
+            {!plottingEnabled && (
+              <>
+                {" "}
+                <span style={{ color: "#a87878" }}>Plotting is off — live joint table above still updates.</span>
+              </>
+            )}
           </p>
-          <JointCharts names={jointLive?.names ?? []} samples={jointHistory} />
+          {plottingEnabled ? (
+            <JointCharts names={jointLive?.names ?? []} samples={jointHistory} />
+          ) : (
+            <p className="mono" style={{ margin: 0, color: "#666", fontSize: "0.85rem" }}>
+              Charts hidden; enable plotting to record and display history again.
+            </p>
+          )}
         </div>
       </div>
 

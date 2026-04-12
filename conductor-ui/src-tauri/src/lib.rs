@@ -199,6 +199,31 @@ fn teleop_status(state: State<'_, TeleopChild>) -> Result<TeleopStatus, String> 
 }
 
 /// One request/reply round-trip to `robot-gateway` skills IPC (same JSON line protocol as `nc`).
+/// One request/reply to `brain-rot` control TCP (default `127.0.0.1:9844`): one JSON line in, one line out.
+#[tauri::command]
+async fn brain_rot_control(addr: String, line: String) -> Result<String, String> {
+    let addr = addr.trim();
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("brain-rot control TCP connect {addr}: {e}"))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut payload = line;
+    if !payload.ends_with('\n') {
+        payload.push('\n');
+    }
+    write_half
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("brain-rot control write: {e}"))?;
+    let mut reader = BufReader::new(read_half);
+    let mut out = String::new();
+    reader
+        .read_line(&mut out)
+        .await
+        .map_err(|e| format!("brain-rot control read: {e}"))?;
+    Ok(out.trim().to_string())
+}
+
 #[tauri::command]
 async fn skills_invoke(addr: String, line: String) -> Result<String, String> {
     let addr = addr.trim();
@@ -340,6 +365,7 @@ pub fn run() {
             gateway_send,
             gateway_disconnect,
             skills_invoke,
+            brain_rot_control,
             teleop_list_devices,
             teleop_default_binary_path,
             teleop_start,

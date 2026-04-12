@@ -1,0 +1,114 @@
+# Maurice — character, kinematics (from maurice_sim URDF), cameras, and prompts for brain-rot / future MCP.
+# URDF: innate-os/ros2_ws/src/maurice_bot/maurice_sim/urdf/maurice.urdf
+
+version: 1
+
+robot:
+  name: maurice
+  description: >-
+    Mobile base with a single manipulator arm and stereo head cameras.
+    Base root link is base_link; odom→base_link comes from bringup.
+
+# ROS compressed image topics must match robot-gateway `topics.images` (see config/robot-gateway.yaml).
+cameras:
+  front:
+    label: Head stereo — left camera (forward / “world” view)
+    topic_substring: main_camera
+    urdf:
+      link: head_camera_left
+      optical_frame: camera_optical_frame
+      notes: Stereo pair on head; Z forward in optical frame (ROS convention).
+  arm:
+    label: Wrist-mounted arm camera (manipulator-centric view)
+    topic_substring: mars/arm/image
+    urdf:
+      link: arm_camera_link
+      parent_link: link5
+      notes: Fixed to link5; pitched ~25° (rpy 0 0.43633 0) in URDF.
+
+# Derived from maurice.urdf — revolute limits in radians; axes in parent frame.
+kinematics:
+  arm:
+    description: Six commanded joints; joint6M mimics joint6 (gripper fingers).
+    command_joint_names: [joint1, joint2, joint3, joint4, joint5, joint6]
+    joints:
+      - name: joint1
+        parent: base_link
+        child: link1
+        axis: [0, 0, 1]
+        limit_rad: [-1.5708, 1.5708]
+      - name: joint2
+        parent: link1
+        child: link2
+        axis: [0, 1, 0]
+        limit_rad: [-1.5708, 1.22]
+      - name: joint3
+        parent: link2
+        child: link3
+        axis: [0, 1, 0]
+        limit_rad: [-1.5708, 1.7453]
+      - name: joint4
+        parent: link3
+        child: link4
+        axis: [0, 1, 0]
+        limit_rad: [-1.9199, 1.7453]
+      - name: joint5
+        parent: link4
+        child: link5
+        axis: [1, 0, 0]
+        limit_rad: [-1.5708, 1.5708]
+      - name: joint6
+        parent: link5
+        child: link61
+        axis: [0, 0, -1]
+        limit_rad: [-0.8727, 0.3491]
+        note: Gripper finger; joint6M mirrors with multiplier -1 (coupled).
+  head:
+    joint_head:
+      parent: base_link
+      child: head
+      axis: [0, -1, 0]
+      limit_rad: [-0.1745, 0.5236]
+      note: Not exposed on robot-gateway IPC yet; describe only unless extended.
+
+# Base motion via geometry_msgs/Twist on /cmd_vel (gateway IPC op cmd_vel).
+locomotion:
+  cmd_vel:
+    linear_x_m_s: forward (+) / backward (-)
+    angular_z_rad_s: counterclockwise (+) / clockwise (-)
+
+# Prompts — brain-rot sends multimodal_user combining these (see prompts.combined_user_suffix).
+prompts:
+  voice_persona: >-
+    You are the robot’s spoken voice: short, clear, PG, slightly playful.
+    Keep speech separate from motion: what you say aloud must stay natural for TTS.
+
+  motion_and_arm: >-
+    You may propose base motion (cmd_vel) and arm joint targets in radians.
+    Respect joint limits in kinematics.arm.joints. Prefer small, safe increments.
+    When the user message includes “Current measured arm joint positions”, treat that array as the
+    baseline; output absolute joint angles in the same joint1..joint6 order (or null to hold).
+    If unsure and no baseline is given, set motion fields to null.
+
+  json_contract: >-
+    Reply with exactly one JSON object (no markdown fences), keys:
+    speech (string, what the robot should say via TTS; can be empty),
+    cmd_vel ({ "linear_x": number, "angular_z": number } or null),
+    arm_position_rad (array of 6 numbers for joint1..joint6, or null).
+    Use null when no change. Numbers must be JSON numbers.
+
+  combined_user_suffix: >-
+    First images are labeled by camera. Then answer with the JSON object only.
+
+# Spoken lines are routed to /brain/tts; motion uses separate IPC ops (see robot-gateway).
+voice:
+  separate_from_motion: true
+  ipc:
+    brain_tts_topic_via_gateway: /brain/tts
+
+# Future: MCP tools / skills will live in the not-my-body package (stub).
+future_integrations:
+  mcp_skills:
+    repo_path: not-my-body
+    note: >-
+      Planned MCP servers for skills, scene memory, and tool use — not wired here yet.

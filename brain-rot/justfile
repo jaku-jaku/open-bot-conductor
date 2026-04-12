@@ -1,0 +1,42 @@
+# Camera IPC → Gemini → brain_tts (`brain-rot`). Invoke: `just brain-rot::…`
+# Requires `robot-gateway` telemetry IPC (default 127.0.0.1:9842). Uses `invocation_directory()` so run `just` from the repo root (finds `./secret.env`).
+
+[private]
+_default:
+	@just --justfile {{justfile()}} --list brain-rot
+
+# Copy `secret.env.template` → `secret.env` in the directory you ran `just` from (use repo root)
+init-secrets:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	root="{{invocation_directory()}}"
+	if [[ -f "$root/secret.env" ]]; then
+		echo "secret.env already exists: $root/secret.env"
+		exit 0
+	fi
+	cp "$root/secret.env.template" "$root/secret.env"
+	echo "Created $root/secret.env — add GEMINI_API_KEY, then e.g. \`just brain-rot::run\` from this directory."
+
+# Directory you ran `just` from — use repo root so `cargo -p` and `./secret.env` match.
+ws := invocation_directory()
+
+# Debug build
+build-dev:
+	cd {{ws}} && cargo build -p brain-rot
+
+# Release build
+build:
+	cd {{ws}} && cargo build -p brain-rot --release
+
+# Run (loads `./secret.env` when invoked from repo root)
+run *extra:
+	cd {{ws}} && cargo run -p brain-rot -- {{extra}}
+
+run-release *extra:
+	cd {{ws}} && cargo run -p brain-rot --release -- {{extra}}
+
+check:
+	cd {{ws}} && cargo check -p brain-rot
+
+clippy:
+	cd {{ws}} && cargo clippy -p brain-rot -- -D warnings
