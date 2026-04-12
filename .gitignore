@@ -37,3 +37,5 @@ conductor-ui/src-tauri/target/
 
 # Local venv for `just openai-whisper`
 tools/openai-whisper/.venv/
+*.venv
+*.pyc
