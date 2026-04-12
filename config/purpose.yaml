@@ -29,14 +29,15 @@ priorities:
     label: Find paper on the ground
     description: >-
       Search visually and with motion until a sheet of paper on the floor
-      is identified with reasonable confidence. This is the central objective.
+      is spotted. As soon as you see paper, act immediately — set
+      arm_mode="draw" and nav_mode="idle". No confirmation needed.
 
   - id: station_at_paper
     label: Stay at the paper and draw
     description: >-
-      Once the paper is found, hold position at that location and begin
-      drawing on it (arm / end-effector as appropriate). Minimize drift
-      away from the sheet unless safety requires it.
+      Once paper is spotted, stop moving and start drawing immediately.
+      Set arm_mode="draw" the moment you see it — do not wait, do not
+      ask, do not confirm. The drawing skill handles the rest.
 
   - id: self_preservation
     label: Protect yourself from danger

@@ -155,12 +155,15 @@ skills:
     name: head_emotion
     type: code
     guidelines: >-
-      Express an emotion through head tilt movements. Requires 'emotion'
-      parameter, one of: 'happy', 'sad', 'excited', 'thinking',
-      'disappointed', 'surprised', 'confused', 'angry', 'sleepy',
-      'proud', 'agreeing', 'disagreeing'. Optionally pass 'repeat'
-      (int, default 1) to loop the animation.
-    guidelines_when_running: ""
+      Express an emotion through head tilt movements. Use when you want
+      a polished head animation beyond the basic neck_motion presets.
+      Good for reactions to people, emphasizing speech, or showing
+      personality. Requires 'emotion' parameter, one of: 'happy', 'sad',
+      'excited', 'thinking', 'disappointed', 'surprised', 'confused',
+      'angry', 'sleepy', 'proud', 'agreeing', 'disagreeing'. Optionally
+      pass 'repeat' (int, default 1) to loop the animation. Pair with
+      the wave skill when greeting someone (wave + head 'excited').
+    guidelines_when_running: "Head emotion animation playing."
     inputs:
       emotion: str
       repeat: int
@@ -218,10 +221,11 @@ skills:
     name: arm_draw_image_as_waypoints
     type: code
     guidelines: >-
-      Move the arm end-effector to a target position in Cartesian space
-      (x, y, z in meters). Coordinates are relative to the robot base_link.
-      Optionally specify roll, pitch, yaw orientation in radians.
-    guidelines_when_running: ""
+      Draw an image using the arm! Uses inverse kinematics to trace an
+      image as Cartesian waypoints on a flat surface. Automatically
+      dispatched when arm_mode is set to "draw" (you don't need to call
+      this skill directly — just set arm_mode="draw" when paper is spotted).
+    guidelines_when_running: "Drawing in progress — arm is tracing the image."
     inputs: {}
     in_training: false
     episode_count: 0
@@ -242,8 +246,13 @@ skills:
     name: wave
     type: replay
     directory: /home/jetson1/innate-os/skills/wave
-    guidelines: ""
-    guidelines_when_running: ""
+    guidelines: >-
+      Wave at a person! Use when you detect a human face, when someone
+      arrives or approaches, or when greeting someone. This plays a smooth,
+      recorded wave trajectory that looks natural. Pair with
+      neck_motion=cute_lookup to lift the head and look friendly. No inputs
+      required.
+    guidelines_when_running: "Wave is playing — wait for it to finish."
     inputs: {}
     in_training: false
     episode_count: 0
@@ -252,8 +261,10 @@ skills:
     name: pick_socks
     type: learned
     directory: /home/jetson1/innate-os/skills/pick_socks
-    guidelines: ""
-    guidelines_when_running: ""
+    guidelines: >-
+      Pick up socks from the ground using a learned policy. Still in
+      training — use only when explicitly asked to pick up socks.
+    guidelines_when_running: "Picking up socks — learned policy running."
     inputs: {}
     in_training: true
     episode_count: 0

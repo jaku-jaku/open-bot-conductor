@@ -2440,7 +2440,13 @@ html, body, #root {
   border-bottom: 2px solid rgba(116, 143, 252, 0.4);
 }
 
-/* Initial anchor positions (overridden once user drags → widget--free) */
+/* Initial anchor positions (overridden once user drags → widget--free)
+ *
+ *  Layout goal:
+ *    Bottom row:    [Supervisor]  [Cameras]  [Map]
+ *    Above-bottom:  [Joints] (left)          [Energy] (right)
+ *    Top-center:    [Speech]
+ */
 .widget--pos-speech {
   top: auto;
   left: 50%;
@@ -2449,10 +2455,10 @@ html, body, #root {
   transform: translateX(-50%);
   z-index: 14;
 }
-.widget--pos-joints   { bottom: 17rem; left: 0.5rem; z-index: 10; }
-.widget--pos-cameras  { bottom: 0.5rem; left: 0.5rem; z-index: 8; }
+.widget--pos-joints   { bottom: 16rem; left: 0.5rem; z-index: 10; }
+.widget--pos-energy   { bottom: 16rem; right: 0.5rem; z-index: 11; }
+.widget--pos-cameras  { bottom: 0.5rem; left: 50%; transform: translateX(-50%); z-index: 8; }
 .widget--pos-map      { bottom: 0.5rem; right: 0.5rem; z-index: 8; }
-.widget--pos-energy   { top: 50%; right: 0.5rem; transform: translateY(-50%); z-index: 11; }
 
 .widget__map-content {
   display: flex;
@@ -5294,23 +5300,72 @@ html, body, #root {
   color: #7878a0;
 }
 
-/* ── Supervisor overlay (floats inside 3D viewer) ──────────────────────── */
+/* ── Supervisor overlay (draggable panel inside 3D viewer) ──────────────── */
 
 .supervisor-overlay {
   position: absolute;
-  bottom: 3.8rem;
-  left: 0.75rem;
-  z-index: 25;
+  bottom: 0.5rem;
+  left: 0.5rem;
+  z-index: 35;
+  width: 18rem;
+  border-radius: 0.6rem;
+  border: 1px solid rgba(100, 90, 180, 0.35);
+  background: rgba(12, 10, 28, 0.92);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(80, 70, 160, 0.1);
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  max-width: min(22rem, 45%);
-  pointer-events: auto;
+  overflow: hidden;
+}
+
+/* drag handle bar */
+.supervisor-overlay__handle {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.55rem;
+  background: rgba(40, 36, 80, 0.6);
+  border-bottom: 1px solid rgba(100, 90, 180, 0.2);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.supervisor-overlay__handle:active {
+  cursor: grabbing;
+}
+.supervisor-overlay__grip {
+  display: inline-block;
+  width: 1rem;
+  height: 0.55rem;
+  background: repeating-linear-gradient(
+    0deg,
+    rgba(140, 130, 220, 0.35) 0px,
+    rgba(140, 130, 220, 0.35) 2px,
+    transparent 2px,
+    transparent 4px
+  );
+  border-radius: 1px;
+  flex-shrink: 0;
+}
+.supervisor-overlay__title {
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(200, 190, 255, 0.7);
+}
+
+.supervisor-overlay__body {
+  padding: 0.45rem 0.55rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
 }
 
 .supervisor-overlay__row {
   display: flex;
-  gap: 0.35rem;
+  gap: 0.3rem;
   align-items: stretch;
 }
 
@@ -5318,13 +5373,12 @@ html, body, #root {
   flex: 1;
   min-width: 0;
   font-size: 0.78rem;
-  padding: 0.3rem 0.5rem;
-  border-radius: 0.4rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.35rem;
   border: 1px solid rgba(80, 80, 140, 0.4);
-  background: rgba(14, 14, 34, 0.85);
-  backdrop-filter: blur(12px);
+  background: rgba(8, 8, 20, 0.7);
   color: #d0d0f0;
-  transition: border-color 0.15s;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 .supervisor-overlay__input::placeholder {
   color: #5a5a8a;
@@ -5332,26 +5386,25 @@ html, body, #root {
 .supervisor-overlay__input:focus {
   border-color: #7c7cf0;
   outline: none;
-  box-shadow: 0 0 0 2px rgba(124, 124, 240, 0.15);
+  box-shadow: 0 0 0 2px rgba(124, 124, 240, 0.18);
 }
 
 .supervisor-overlay__send {
   font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.03em;
-  padding: 0.3rem 0.7rem;
-  border-radius: 0.4rem;
-  border: 1px solid rgba(80, 80, 160, 0.5);
-  background: rgba(42, 42, 94, 0.8);
-  backdrop-filter: blur(12px);
+  padding: 0.35rem 0.75rem;
+  border-radius: 0.35rem;
+  border: 1px solid rgba(100, 90, 200, 0.5);
+  background: rgba(60, 50, 130, 0.6);
   color: #d0d0f0;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s, border-color 0.12s, transform 0.08s;
 }
 .supervisor-overlay__send:hover:not(:disabled) {
-  background: rgba(58, 58, 112, 0.9);
-  border-color: rgba(106, 106, 176, 0.7);
+  background: rgba(80, 70, 160, 0.7);
+  border-color: rgba(130, 120, 220, 0.7);
 }
 .supervisor-overlay__send:active:not(:disabled) {
   transform: scale(0.96);
@@ -5372,27 +5425,26 @@ html, body, #root {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  border-radius: 0.5rem;
+  border-radius: 0.45rem;
   border: 1px solid #2a2a45;
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s, transform 0.1s, box-shadow 0.15s;
-  padding: 0.15rem 0;
-  gap: 0.05rem;
+  padding: 0.1rem 0;
+  gap: 0.04rem;
   position: relative;
 }
 
 .reward-btn--overlay {
-  width: 2rem;
-  height: 2.2rem;
-  background: rgba(20, 20, 42, 0.8);
-  backdrop-filter: blur(12px);
+  width: 1.65rem;
+  height: 1.9rem;
+  background: rgba(20, 18, 40, 0.7);
 }
 .reward-btn__emoji {
-  font-size: 0.9rem;
+  font-size: 0.8rem;
   line-height: 1;
 }
 .reward-btn__val {
-  font-size: 0.5rem;
+  font-size: 0.46rem;
   font-weight: 700;
   line-height: 1;
   color: #6868a0;
@@ -5453,27 +5505,26 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 0.1rem;
-  max-height: 5rem;
+  max-height: 4.5rem;
   overflow-y: auto;
 }
 
 .supervisor-overlay__log-row {
   display: flex;
   align-items: baseline;
-  gap: 0.4rem;
-  font-size: 0.62rem;
+  gap: 0.35rem;
+  font-size: 0.6rem;
   color: #9090c0;
-  padding: 0.12rem 0.35rem;
-  border-radius: 0.25rem;
-  background: rgba(14, 14, 30, 0.75);
-  backdrop-filter: blur(8px);
+  padding: 0.1rem 0.3rem;
+  border-radius: 0.2rem;
+  background: rgba(16, 14, 32, 0.6);
 }
 .supervisor-overlay__log-row--reward {
   background: rgba(124, 124, 240, 0.08);
 }
 .supervisor-overlay__log-time {
   font-family: "JetBrains Mono", "Fira Code", monospace;
-  font-size: 0.52rem;
+  font-size: 0.5rem;
   color: #5a5a8a;
   white-space: nowrap;
 }

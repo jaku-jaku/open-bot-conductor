@@ -603,7 +603,7 @@ struct EmojiEvent {
 
 #[derive(Default, Clone, Debug)]
 struct OrchestratorState {
-    /// "interaction" | "emotion" | "idle"
+    /// "interaction" | "emotion" | "idle" | "draw"
     arm_mode: String,
     /// "explore" | "follow" | "avoid" | "idle"
     nav_mode: String,
@@ -615,6 +615,9 @@ struct OrchestratorState {
     /// Set by ARM agent when wrist camera sees a wall/obstacle close to the arm.
     /// NAV agent reads this and backs away to prevent arm collision.
     wall_nearby: bool,
+    /// True while an innate-os skill that controls the arm is executing —
+    /// arm agent commands are suppressed to avoid conflicting with the skill's trajectory.
+    skill_active: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,13 +1402,9 @@ fn build_voice_system(
     purpose: Option<&purpose::PurposeFile>,
     skills: Option<&[purpose::SkillEntry]>,
 ) -> String {
-    let free_will = purpose.map(|p| p.free_will).unwrap_or(false);
     let cfg = character.agents.voice.as_ref();
-    let contract = if free_will {
-        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null, "skill": {"skill_type": string, "inputs": object}|null}"#
-    } else {
-        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null}"#
-    };
+    let contract =
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null, "skill": {"skill_type": string, "inputs": object}|null}"#;
     let mut out = agent_system_prompt(
         cfg.and_then(|c| c.system_prompt.as_deref()),
         cfg.and_then(|c| c.json_contract.as_deref()),
@@ -1424,13 +1423,11 @@ fn build_voice_system(
             out.push_str("\nSet \"neck_motion\" to play a neck gesture while you speak, or reference these in arm_seed.");
         }
     }
-    if free_will {
-        if let Some(sk) = skills {
-            let block = purpose::skills_prompt_block(sk);
-            if !block.is_empty() {
-                out.push_str("\n\n");
-                out.push_str(&block);
-            }
+    if let Some(sk) = skills {
+        let block = purpose::skills_prompt_block(sk);
+        if !block.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&block);
         }
     }
     purpose::prepend_system_block(out, purpose)
@@ -1528,6 +1525,18 @@ async fn handle_arm_result(
                                 if let Some(speech) = v.get("speech").and_then(|x| x.as_str()) {
                                     enqueue_speech(speech, tts_tx, tts_delay_ms);
                                 }
+                            }
+                            // Suppress arm/emotion/neck commands while an
+                            // innate-os skill owns the arm (drawing, wave, etc.).
+                            if orchestrator.lock().await.skill_active {
+                                debug!("[ARM] skill active — suppressing arm commands");
+                                // Update wall_nearby even during drawing so nav
+                                // can still react to obstacles.
+                                if let Some(wn) = v.get("wall_nearby").and_then(|x| x.as_bool()) {
+                                    orchestrator.lock().await.wall_nearby = wn;
+                                }
+                                busy.store(false, Ordering::Relaxed);
+                                return;
                             }
                             // Emotion animation — takes priority over arm_joints when present.
                             let emotion_played = if let Some(ename) = v
@@ -1890,6 +1899,46 @@ async fn handle_voice_result(
                             if !arm_seed.is_empty() {
                                 info!("[VOICE] arm_seed: {arm_seed}");
                             }
+
+                            // Drawing skill — dispatch the real IK-based drawing skill
+                            // when voice agent sets arm_mode="draw". The innate-os skill
+                            // handles safe Cartesian trajectory planning; arm agent
+                            // commands are suppressed while it runs.
+                            if arm_mode == "draw" {
+                                let was_active = orchestrator.lock().await.skill_active;
+                                if !was_active {
+                                    if let Some(ipc_path) = skills_ipc {
+                                        info!("[VOICE] arm_mode=draw → dispatching innate-os drawing skill");
+                                        let ipc = ipc_path.to_string();
+                                        let orch = orchestrator.clone();
+                                        {
+                                            orchestrator.lock().await.skill_active = true;
+                                        }
+                                        tokio::spawn(async move {
+                                            dispatch_skill_via_ipc(
+                                                ipc,
+                                                "innate-os/arm_draw_image_as_waypoints".to_string(),
+                                                json!({}),
+                                            )
+                                            .await;
+                                            {
+                                                let mut state = orch.lock().await;
+                                                state.skill_active = false;
+                                                if state.arm_mode == "draw" {
+                                                    state.arm_mode = "emotion".to_string();
+                                                    state.arm_seed = "Drawing finished! Set emotion=happy, neck_motion=nod_nod_nod — celebrate the artwork!".to_string();
+                                                }
+                                            }
+                                            info!("[VOICE] drawing skill completed, arm agent resumed");
+                                        });
+                                    } else {
+                                        warn!("[VOICE] arm_mode=draw but skills_ipc not configured");
+                                    }
+                                } else {
+                                    info!("[VOICE] skill already active, skipping draw dispatch");
+                                }
+                            }
+
                             // Inner thought — log Maurice's thinking (not spoken aloud).
                             if let Some(thought) = v.get("inner_thought").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                                 info!("[VOICE] inner_thought: {thought}");
@@ -1936,7 +1985,7 @@ async fn handle_voice_result(
                                 }
                             }
 
-                            // Skill dispatch (Free Spirit) — LLM requests a ROS skill execution.
+                            // Skill dispatch — LLM requests a ROS skill execution.
                             if let Some(skill_obj) = v.get("skill").filter(|x| !x.is_null() && x.is_object()) {
                                 if let Some(ipc_path) = skills_ipc {
                                     let skill_type = skill_obj
@@ -1949,10 +1998,22 @@ async fn handle_voice_result(
                                         .cloned()
                                         .unwrap_or(json!({}));
                                     if !skill_type.is_empty() {
-                                        info!("[VOICE] free-will skill → {skill_type}");
+                                        info!("[VOICE] skill dispatch → {skill_type}");
+                                        let controls_arm = skill_type.contains("wave")
+                                            || skill_type.contains("arm_")
+                                            || skill_type.contains("pick_")
+                                            || skill_type.contains("head_emotion");
+                                        if controls_arm {
+                                            orchestrator.lock().await.skill_active = true;
+                                        }
                                         let ipc = ipc_path.to_string();
+                                        let orch = orchestrator.clone();
                                         tokio::spawn(async move {
-                                            dispatch_skill_via_ipc(ipc, skill_type, inputs).await;
+                                            dispatch_skill_via_ipc(ipc, skill_type.clone(), inputs).await;
+                                            if controls_arm {
+                                                orch.lock().await.skill_active = false;
+                                                info!("[VOICE] skill {skill_type} completed, arm agent resumed");
+                                            }
                                         });
                                     } else {
                                         warn!("[VOICE] skill object missing skill_type");
@@ -2267,33 +2328,29 @@ async fn main() -> Result<()> {
         None
     });
 
-    // Skills catalog — loaded when purpose has `free_will: true`.
-    let free_will = purpose_arc.as_ref().as_ref().map(|p| p.free_will).unwrap_or(false);
-    let skills_catalog: Arc<Vec<purpose::SkillEntry>> = Arc::new(if free_will {
-        let skills_path = purpose_arc
-            .as_ref()
-            .as_ref()
-            .and_then(|p| p.skills_file.as_deref())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| args.skills.clone());
+    // Skills catalog — always loaded so the voice agent can dispatch skills
+    // contextually (wave, drawing, etc.) regardless of free_will mode.
+    let skills_path = purpose_arc
+        .as_ref()
+        .as_ref()
+        .and_then(|p| p.skills_file.as_deref())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.skills.clone());
+    let skills_catalog: Arc<Vec<purpose::SkillEntry>> = Arc::new(
         match purpose::load_skills(&skills_path) {
             Ok(sk) => {
-                info!("loaded {} skills for free-will mode from {}", sk.len(), skills_path.display());
+                info!("loaded {} skills from {}", sk.len(), skills_path.display());
                 sk
             }
             Err(e) => {
-                warn!("failed to load skills from {}: {e:#} — Free Spirit without skill catalog", skills_path.display());
+                warn!("failed to load skills from {}: {e:#}", skills_path.display());
                 Vec::new()
             }
         }
-    } else {
-        Vec::new()
-    });
-    let skills_ipc: Option<String> = if free_will {
-        info!("free-will mode enabled — skills IPC at {}", args.skills_ipc);
+    );
+    let skills_ipc: Option<String> = {
+        info!("skills IPC at {}", args.skills_ipc);
         Some(args.skills_ipc.clone())
-    } else {
-        None
     };
 
     let last_neck_deg: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
@@ -2408,20 +2465,27 @@ async fn main() -> Result<()> {
 
                         match t.channel.as_str() {
                             "image" => {
-                                let mime_s = mime_for_compressed(&t.msg).to_string();
-                                let Ok(bytes) = compressed_image_to_jpeg_bytes(&t.msg) else { continue; };
-                                if bytes.is_empty() { continue; }
-                                let id_opt = if character.cameras.is_empty() {
-                                    if topic_filter.is_empty() || t.topic.contains(&topic_filter) {
-                                        Some("front".to_string())
+                                let latest = latest.clone();
+                                let character = character.clone();
+                                let topic_filter = topic_filter.clone();
+                                let topic = t.topic;
+                                let msg = t.msg;
+                                tokio::spawn(async move {
+                                    let mime_s = mime_for_compressed(&msg).to_string();
+                                    let Ok(bytes) = compressed_image_to_jpeg_bytes(&msg) else { return; };
+                                    if bytes.is_empty() { return; }
+                                    let id_opt = if character.cameras.is_empty() {
+                                        if topic_filter.is_empty() || topic.contains(&topic_filter) {
+                                            Some("front".to_string())
+                                        } else {
+                                            None
+                                        }
                                     } else {
-                                        None
-                                    }
-                                } else {
-                                    character.camera_id_for_topic(&t.topic)
-                                };
-                                let Some(id) = id_opt else { continue; };
-                                latest.lock().await.insert(id, (t.topic, bytes, mime_s));
+                                        character.camera_id_for_topic(&topic)
+                                    };
+                                    let Some(id) = id_opt else { return; };
+                                    latest.lock().await.insert(id, (topic, bytes, mime_s));
+                                });
                             }
                             "joints" => {
                                 if !joint_topic_filter.is_empty() && !t.topic.contains(&joint_topic_filter) {
@@ -2470,6 +2534,7 @@ async fn main() -> Result<()> {
         arm_seed: "Set emotion=happy, neck_motion=cute_lookup — just woke up, ready to explore!".to_string(),
         recent_speeches: VecDeque::new(),
         wall_nearby: false,
+        skill_active: false,
     }));
 
     // Persistent memory — accumulates observations, theories, people, questions.

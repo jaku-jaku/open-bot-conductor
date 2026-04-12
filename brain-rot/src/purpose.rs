@@ -98,15 +98,15 @@ impl PurposeFile {
     }
 }
 
-/// Build a prompt block listing available skills for free-will mode.
+/// Build a prompt block listing available skills.
 pub fn skills_prompt_block(skills: &[SkillEntry]) -> String {
     if skills.is_empty() {
         return String::new();
     }
     let mut lines = Vec::new();
-    lines.push("=== AVAILABLE SKILLS (Free Spirit) ===".to_string());
+    lines.push("=== AVAILABLE SKILLS ===".to_string());
     lines.push(
-        "Set the \"skill\" field in your JSON reply to invoke a skill autonomously. Format:".to_string(),
+        "Set the \"skill\" field in your JSON reply to invoke a skill. Format:".to_string(),
     );
     lines.push(
         r#"  "skill": {"skill_type": "<id>", "inputs": {<key>: <value>, ...}} | null"#.to_string(),

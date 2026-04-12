@@ -210,16 +210,16 @@ function redactTelemetryForPreview(line: TelemetryLine): Record<string, unknown>
   return out;
 }
 
-function formatTelemetryLineForDisplay(payload: string): {
+function formatTelemetryLineForDisplay(payload: string, preParsed?: TelemetryLine | null): {
   meta: { channel: string; topic: string } | null;
   preview: string;
 } {
   const trimmed = payload.trim();
-  if (!trimmed) {
+  if (!trimmed && !preParsed) {
     return { meta: null, preview: "—" };
   }
   try {
-    const parsed = JSON.parse(trimmed) as TelemetryLine;
+    const parsed = preParsed ?? (JSON.parse(trimmed) as TelemetryLine);
     const ch = typeof parsed.channel === "string" ? parsed.channel : "";
     const topic = typeof parsed.topic === "string" ? parsed.topic : "";
     const meta =
@@ -1842,8 +1842,17 @@ export default function App() {
         const payload = ev.payload;
         ipcHzWindowRef.current += 1;
         setIpcMsgCount((c) => c + 1);
-        const { meta, preview } = formatTelemetryLineForDisplay(payload);
-        pendingPreviewRef.current = { meta, preview };
+        let parsed: TelemetryLine | null = null;
+        try { parsed = JSON.parse(payload) as TelemetryLine; } catch { /* non-JSON line */ }
+        if (parsed?.channel === "image") {
+          pendingPreviewRef.current = {
+            meta: { channel: "image", topic: parsed.topic ?? "—" },
+            preview: "[camera frame]",
+          };
+        } else {
+          const { meta, preview } = formatTelemetryLineForDisplay(payload, parsed);
+          pendingPreviewRef.current = { meta, preview };
+        }
         if (previewRafRef.current === null) {
           previewRafRef.current = requestAnimationFrame(() => {
             previewRafRef.current = null;
@@ -1854,8 +1863,7 @@ export default function App() {
             setIpcPreview(p.preview);
           });
         }
-        try {
-          const parsed = JSON.parse(payload) as TelemetryLine;
+        if (parsed) {
           if (parsed.channel === "joints" && parsed.msg && typeof parsed.msg === "object") {
             const m = parsed.msg as Record<string, unknown>;
             const names = (m.name as string[]) ?? [];
@@ -2096,8 +2104,6 @@ export default function App() {
             const map = String((parsed.msg as Record<string, unknown>).data ?? "").trim();
             setNavCurrentMap(map || null);
           }
-        } catch {
-          /* ignore parse errors for partial lines */
         }
       });
       const fnDisc = await listen("gateway-disconnected", () => {
