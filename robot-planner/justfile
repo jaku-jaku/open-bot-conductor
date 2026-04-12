@@ -1,0 +1,26 @@
+# FK/IK TCP service (`robot-planner`). Invoke: `just robot-planner::…`
+# Conductor’s “Start” button runs `target/debug/robot-planner` when present; build it with
+# `build-dev` or rely on `just conductor-ui::dev` (builds this crate before Tauri).
+
+[private]
+_default:
+	@just --justfile {{justfile()}} --list robot-planner
+
+# Release binary → repo `target/release/robot-planner`
+build:
+	cd {{justfile_directory()}} && cargo build -p robot-planner --release
+
+# Debug binary → repo `target/debug/robot-planner` (what Conductor prefers)
+build-dev:
+	cd {{justfile_directory()}} && cargo build -p robot-planner
+
+# Run standalone planner IPC (default bind 127.0.0.1:9845). If robot-gateway is up, start it with
+# `--no-planner` / ROBOT_GATEWAY_NO_PLANNER=1 / `ipc.disable_planner: true`, or use a different `--bind`.
+run *extra:
+	cd {{justfile_directory()}} && cargo run -p robot-planner -- {{extra}}
+
+check:
+	cd {{justfile_directory()}} && cargo check -p robot-planner
+
+clippy:
+	cd {{justfile_directory()}} && cargo clippy -p robot-planner -- -D warnings

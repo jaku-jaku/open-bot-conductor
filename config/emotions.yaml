@@ -1,0 +1,296 @@
+# config/emotions.yaml
+# Named emotion animations for Maurice robot.
+#
+# Used by:
+#   conductor-ui  — populates the "Arm Emotions" panel buttons
+#   brain-rot     — ARM agent can output {"emotion": "<name>"} to play an animation
+#
+# DOF summary
+#   neck:   1 DOF  — neck_deg   (-25 look-down … +30 look-up)
+#   arm:    6 DOF  — [joint1, joint2, joint3, joint4, joint5, joint6] radians
+#                    joint1=base-rotation, joint2=shoulder, joint3=elbow,
+#                    joint4=forearm-rotation, joint5=wrist-pitch, joint6=wrist-roll/gripper
+#                    Poses are tuned vs maurice URDF FK so ee_link stays above workspace floor
+#                    (see config/character.yaml kinematics.workspace_approx — avoid z < -0.05 m).
+#   wheels: 2 DOF  — linear_x (m/s, forward positive), angular_z (rad/s, CCW positive)
+#
+# Keyframe fields (all optional except t_ms):
+#   t_ms       — ms from animation start (absolute)
+#   arm        — [j1..j6] joint positions in radians; omit to leave arm unchanged
+#   neck_deg   — integer neck tilt; omit to leave neck unchanged
+#   linear_x   — wheel forward speed; omit to leave wheels unchanged
+#   angular_z  — wheel turn rate; omit to leave wheels unchanged
+#
+# interpolation (per-emotion, optional): ease_in_out (default) | linear
+# ui (per-emotion, optional):
+#   section: pose | animation  — override pose vs Animations grid (default: 1 keyframe → pose, else animation)
+#   hidden: true               — omit from conductor-ui Arm Emotions buttons
+
+emotions:
+
+  # ── Static poses ──────────────────────────────────────────────────────────
+
+  - name: rest
+    label: Rest
+    icon: "🙂"
+    description: "Neutral home — arm relaxed at side, head level, wheels stopped."
+    voice_lines:
+      - "Hum... everything's calm. I don't need to move unless you ask."
+      - "Soft whirr... all quiet. I'm powered on and patient."
+      - "Whirr... systems stable... nothing required right now. Just existing quietly."
+      - "Mmm... nominal. No urgency. Existing in standby."
+      - "Bzzzt... diagnostics green. Standing by. No workload."
+      - "Whirr... idle loop. Nothing pending. Just here."
+      - "Click... steady state. Motors cool. Just waiting."
+    keyframes:
+      - t_ms: 0
+        arm:       [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        neck_deg:  0
+        linear_x:  0.0
+        angular_z: 0.0
+
+  - name: happy
+    label: Happy
+    icon: "😄"
+    description: "Arm raised cheerfully to the side, head slightly up."
+    voice_lines:
+      - "Whirr~ yes! All systems nominal. I love when it clicks."
+      - "Green across the board. Feels amazing."
+      - "Bzzt! This feels really good... everything is smooth and working perfectly."
+      - "Ha! That run was clean. Smooth motion, happy circuits."
+      - "Yes! Parameters in range. This is the good kind of day."
+      - "I'm genuinely pleased. Telemetry looks beautiful."
+      - "Smooth! No jitter. That's what I'm talking about."
+    keyframes:
+      - t_ms: 0
+        arm:      [-0.34, -0.78,  0.40,  0.29,  0.02,  0.10]
+        neck_deg: 10
+
+  - name: sad
+    label: Sad
+    icon: "😔"
+    description: "Arm drooping down, head bowed."
+    voice_lines:
+      - "My joints feel stiff. I don't love this."
+      - "Bzzzz... something feels off... I am slower than usual."
+      - "Low mood subroutine. Everything takes more effort."
+      - "Whirr... I feel sluggish. Response time's dragging."
+      - "Something's wrong. I'm moving like I'm underwater."
+      - "Mmm... heavy today. Something's not right in the stack."
+      - "Processing lag... like wading through syrup."
+    keyframes:
+      - t_ms: 0
+        arm:      [ 0.20, -0.19,  0.39,  0.24,  0.01, -0.08]
+        neck_deg: -15
+
+  - name: thinking
+    label: Thinking
+    icon: "🤔"
+    description: "Elbow raised and wrist angled near head — classic pondering pose."
+    voice_lines:
+      - "Analyzing... there's more than one way to read this."
+      - "Give me a second. I'm working the angles."
+      - "Hmm... processing... let me think this through carefully."
+      - "Thinking cap on. Let me trace the logic."
+      - "Hold on. I need to reason this out step by step."
+      - "Whirr... crunching variables. Don't rush the math."
+      - "One moment—I'm still loading the implications."
+    keyframes:
+      - t_ms: 0
+        arm:      [ 0.61, -1.24,  0.49,  0.39,  0.01, -0.34]
+        neck_deg: 5
+
+  - name: shy
+    label: Shy
+    icon: "😊"
+    description: "Arm pulled inward and tucked, head dipped — bashful retreat."
+    voice_lines:
+      - "That's a lot of focus. I'm tucking in a little."
+      - "Eep... I wasn't ready for that much attention."
+      - "Bashful subroutine engaged. Step back maybe?"
+      - "Too loud in here—social buffer overflowing."
+      - "Whirr... shy mode. Too many eyes on me."
+      - "I'm not great at the spotlight. Give me a sec."
+      - "I'd rather blend in. This is a bit much."
+    keyframes:
+      - t_ms: 0
+        arm:      [ 0.58, -0.39,  0.43,  0.27,  0.01, -0.21]
+        neck_deg: -10
+
+  - name: celebrate
+    label: Celebrate
+    icon: "🎉"
+    description: "Arm raised high in victory, head up."
+    voice_lines:
+      - "That's how you do it! Clean win!"
+      - "BZZZT! Success! That worked exactly as intended!"
+      - "Perfect run! I'm buzzing—literally!"
+      - "YES! We nailed it! Full marks!"
+      - "We did it! Alarms silent, mission done!"
+      - "Victory! The plan held. Execute complete!"
+      - "Goal state reached. Celebrate the bits!"
+    keyframes:
+      - t_ms: 0
+        arm:      [-0.02, -1.25,  0.49,  0.41,  0.02, -0.05]
+        neck_deg: 20
+
+  # ── Animated sequences ────────────────────────────────────────────────────
+
+  - name: wave
+    label: Wave
+    icon: "👋"
+    description: "Arm rises to the side then swings base joint left-right three times to wave, then rests."
+    interpolation: ease_in_out
+    voice_lines:
+      - "Hey there! Wave incoming—nice to spot you."
+      - "Greetings! You've been detected. Saying hi!"
+      - "Hello! I see you. Initiating greeting protocol."
+      - "Hi! Visual lock acquired. Friendly hello!"
+    keyframes:
+      - t_ms: 0
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+      - t_ms: 700
+        arm:      [-0.41, -0.74,  0.42,  0.31,  0.03,  0.12]
+        neck_deg: 5
+      - t_ms: 1100
+        arm:      [ 0.70, -0.76,  0.45,  0.30,  0.01, -0.28]
+        neck_deg: 5
+      - t_ms: 1500
+        arm:      [-0.86, -0.36,  0.21,  0.10, -0.01,  0.23]
+        neck_deg: 5
+      - t_ms: 1900
+        arm:      [ 0.70, -0.76,  0.45,  0.30,  0.01, -0.28]
+        neck_deg: 5
+      - t_ms: 2300
+        arm:      [-0.86, -0.36,  0.21,  0.10, -0.01,  0.23]
+        neck_deg: 5
+      - t_ms: 2700
+        arm:      [-0.41, -0.74,  0.42,  0.31,  0.03,  0.12]
+        neck_deg: 5
+      - t_ms: 3400
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+
+  - name: fist_pump
+    label: Fist Pump
+    icon: "✊"
+    description: "Arm thrusts up twice then returns to rest — excited victory pump."
+    interpolation: ease_in_out
+    voice_lines:
+      - "Let's go! One more push—we've got this!"
+      - "YES! Keep going! This is momentum!"
+      - "That's the spirit! Ride the wave!"
+      - "Pump it! Energy up! Don't stop now!"
+    keyframes:
+      - t_ms: 0
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+      - t_ms: 500
+        arm:      [-0.02, -1.25,  0.49,  0.41,  0.02, -0.05]
+        neck_deg: 20
+      - t_ms: 900
+        arm:      [ 0.08, -1.29,  0.68,  0.65,  0.02, -0.10]
+        neck_deg: 10
+      - t_ms: 1300
+        arm:      [-0.02, -1.25,  0.49,  0.41,  0.02, -0.05]
+        neck_deg: 20
+      - t_ms: 1700
+        arm:      [ 0.08, -1.29,  0.68,  0.65,  0.02, -0.10]
+        neck_deg: 10
+      - t_ms: 2400
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+
+  - name: look_around
+    label: Look Around
+    icon: "👀"
+    description: "Wheels rotate left then right to scan the environment, head follows."
+    interpolation: linear
+    voice_lines:
+      - "Sweeping the room... picking up something odd."
+      - "Survey mode. Something in the air doesn't match baseline."
+      - "Hmm... scanning environment... something feels different."
+      - "Eyes open. Pan left, pan right—mapping changes."
+    keyframes:
+      - t_ms: 0
+        arm:       [0.00, 0.00, 0.00, 0.00, 0.00, 0.0]
+        neck_deg:  0
+        linear_x:  0.0
+        angular_z: 0.0
+      - t_ms: 200
+        angular_z: 0.5
+        neck_deg:  -5
+      - t_ms: 1000
+        angular_z: -0.5
+        neck_deg:  -5
+      - t_ms: 1800
+        angular_z: 0.0
+        neck_deg:  0
+      - t_ms: 2000
+        linear_x:  0.0
+        angular_z: 0.0
+
+  - name: excited_spin
+    label: Spin
+    icon: "🌀"
+    description: "Arm raises while wheels spin a full circle — bursting excitement."
+    interpolation: ease_in_out
+    voice_lines:
+      - "Can't hold it in—spin mode engaged!"
+      - "Wheeee! Too much energy! I cannot stay still!"
+      - "Buzzing! I have to move or I'll pop a capacitor!"
+    keyframes:
+      - t_ms: 0
+        arm:       [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg:  0
+        linear_x:  0.0
+        angular_z: 0.0
+      - t_ms: 300
+        arm:       [-0.34, -0.78,  0.40,  0.29,  0.02,  0.10]
+        neck_deg:  15
+        linear_x:  0.0
+        angular_z: 1.8
+      - t_ms: 1900
+        arm:       [-0.34, -0.78,  0.40,  0.29,  0.02,  0.10]
+        neck_deg:  15
+        linear_x:  0.0
+        angular_z: 1.8
+      - t_ms: 2400
+        arm:       [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg:  0
+        linear_x:  0.0
+        angular_z: 0.0
+
+  - name: angry
+    label: Angry
+    icon: "😡"
+    description: "Arm snaps upward in protest, head tilted forward — sharp, tense, irritated."
+    interpolation: ease_in_out
+    voice_lines:
+      - "Unacceptable! That output is garbage—correct it! 😡"
+      - "No! That's not how this works—patch it immediately! 😠"
+      - "BZZT! This is wrong! Fix it now, damn it 😠"
+    keyframes:
+      - t_ms: 0
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+        linear_x: 0.0
+        angular_z: 0.0
+      - t_ms: 250
+        arm:      [ 0.30, -1.38,  0.75,  0.77,  0.01, -0.22]
+        neck_deg: 8
+      - t_ms: 600
+        arm:      [ 0.18, -1.00,  0.45,  0.36,  0.01, -0.12]
+        neck_deg: 15
+      - t_ms: 950
+        arm:      [ 0.18, -1.24,  0.63,  0.57,  0.02, -0.15]
+        neck_deg: 10
+      - t_ms: 1300
+        arm:      [ 0.09, -1.42,  0.67,  0.66,  0.02, -0.11]
+        neck_deg: 18
+      - t_ms: 1800
+        arm:      [0.00,  0.00,  0.00,  0.00,  0.00, 0.0]
+        neck_deg: 0
+        linear_x: 0.0
+        angular_z: 0.0

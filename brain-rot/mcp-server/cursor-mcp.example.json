@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "robot-gateway": {
+      "command": "python3",
+      "args": [
+        "/ABSOLUTE/PATH/TO/not-very-intuitive-robot/brain-rot/mcp-server/robot_gateway_mcp.py"
+      ],
+      "env": {
+        "ROBOT_GATEWAY_IPC_SKILLS": "/tmp/rg-skills.sock"
+      }
+    }
+  }
+}

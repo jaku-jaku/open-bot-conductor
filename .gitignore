@@ -1,2 +1,41 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Coverage / profiling
+*.profraw
+*.profdata
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+.env.*.local
+secret.txt
+secret.env
+
+# Conductor local cache
+conductor/.cache/
+
+# Saved camera frames (Conductor UI → output/)
+/output/
+
+# Conductor UI (Tauri / Vite)
+conductor-ui/node_modules/
+conductor-ui/dist/
+conductor-ui/src-tauri/target/
+
+# Local venv for `just openai-whisper`
+tools/openai-whisper/.venv/
 *.venv
 *.pyc

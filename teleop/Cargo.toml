@@ -1,0 +1,15 @@
+[package]
+name = "teleop"
+version = "0.1.0"
+edition = "2021"
+description = "Leader arm UDP sender: Dynamixel positions to robot udp_leader_receiver"
+
+[[bin]]
+name = "leader-arm-sender"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+dynamixel2 = "0.9"

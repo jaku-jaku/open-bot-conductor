@@ -1,0 +1,270 @@
+# ROS skills catalog — loaded by brain-rot MCP server and conductor-ui.
+# Mirrors the AvailableSkills message from /brain/available_skills.
+
+version: 1
+
+skills:
+  - id: innate-os/recalibrate_manual
+    name: recalibrate_manual
+    type: code
+    guidelines: >-
+      Manually recalibrate one top corner of the chessboard. The human
+      positions the arm above the center of A8 or H8, then this skill
+      records the position and recomputes the full board calibration
+      using square geometry. Requires 'corner' parameter: 'A8' or 'H8'.
+    guidelines_when_running: ""
+    inputs:
+      corner: str
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/pick_up_piece_simple
+    name: pick_up_piece_simple
+    type: code
+    guidelines: >-
+      Pick up a piece from one square and place it on another without
+      using Gemini vision or base driving. Uses arm orientation changes
+      to reach all ranks. Parameters: square (source, e.g. 'E2'),
+      place_square (target, e.g. 'E4'), piece (str, e.g. 'pawn'),
+      is_capture (bool, True if capturing an opponent piece), speed (float).
+    guidelines_when_running: ""
+    inputs:
+      square: str
+      place_square: str
+      piece: str
+      is_capture: bool
+      speed: float
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/retrieve_emails
+    name: retrieve_emails
+    type: code
+    guidelines: >-
+      Use to retrieve recent emails from the configured email account.
+      Provide the number of emails to retrieve (default is 5). Returns
+      email subjects and content. This should be used when you need to
+      check for recent messages or respond to incoming communications.
+    guidelines_when_running: ""
+    inputs:
+      count: int
+    in_training: false
+    episode_count: 0
+
+  - id: local/arm_zero_position
+    name: arm_zero_position
+    type: code
+    guidelines: >-
+      Use this to move the arm to its zero/home position where all
+      joints are at 0 radians.
+    guidelines_when_running: ""
+    inputs:
+      duration: int
+    in_training: false
+    episode_count: 0
+
+  - id: local/arm_move_to_xyz
+    name: arm_move_to_xyz
+    type: code
+    guidelines: >-
+      Move the arm end-effector to a target position in Cartesian space
+      (x, y, z in meters). Coordinates are relative to the robot base_link.
+      Optionally specify roll, pitch, yaw orientation in radians.
+    guidelines_when_running: ""
+    inputs:
+      x: float
+      y: float
+      z: float
+      roll: float
+      pitch: float
+      yaw: float
+      duration: int
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/navigate_to_position
+    name: navigate_to_position
+    type: code
+    guidelines: >-
+      Use when you need to navigate the robot to the specified position
+      using provided x, y coordinates, and theta (yaw) angle IN RADIANS.
+      If local_frame is set to false, it navigates to a specific point
+      in the map. If local_frame is set to true, it navigates locally,
+      where the robot is currently (0,0).
+    guidelines_when_running: ""
+    inputs:
+      x: float
+      y: float
+      theta: float
+      local_frame: bool
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/send_email
+    name: send_email
+    type: code
+    guidelines: >-
+      Use to send an emergency email notification. Provide a subject
+      and message. You can optionally provide a list of recipients,
+      otherwise it will be sent to the default list. This should be
+      used when a potential emergency is detected and assistance might
+      be required.
+    guidelines_when_running: ""
+    inputs:
+      subject: str
+      message: str
+      recipients: "list[str] | str"
+    in_training: false
+    episode_count: 0
+
+  - id: local/arm_circle_motion
+    name: arm_circle_motion
+    type: code
+    guidelines: >-
+      Move the arm in a circular motion pattern. The circle is traced
+      in the YZ plane (vertical) while maintaining a constant X position.
+      You can specify the center position, radius, number of loops,
+      and speed. A good default center position is x=0.2, y=-0.05,
+      z=0.2 (roughly in front of the robot with arm extended).
+    guidelines_when_running: ""
+    inputs:
+      center_x: float
+      center_y: float
+      center_z: float
+      radius: float
+      num_loops: int
+      points_per_loop: int
+      duration_per_point: float
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/record_position
+    name: record_position
+    type: code
+    guidelines: >-
+      Record the current arm position for a board corner. Requires
+      'corner' parameter: 'top_left', 'top_right', 'bottom_right',
+      or 'bottom_left'. Saves to calibration file and returns coordinates.
+    guidelines_when_running: ""
+    inputs:
+      corner: str
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/head_emotion
+    name: head_emotion
+    type: code
+    guidelines: >-
+      Express an emotion through head tilt movements. Use when you want
+      a polished head animation beyond the basic neck_motion presets.
+      Good for reactions to people, emphasizing speech, or showing
+      personality. Requires 'emotion' parameter, one of: 'happy', 'sad',
+      'excited', 'thinking', 'disappointed', 'surprised', 'confused',
+      'angry', 'sleepy', 'proud', 'agreeing', 'disagreeing'. Optionally
+      pass 'repeat' (int, default 1) to loop the animation. Pair with
+      the wave skill when greeting someone (wave + head 'excited').
+    guidelines_when_running: "Head emotion animation playing."
+    inputs:
+      emotion: str
+      repeat: int
+    in_training: false
+    episode_count: 0
+
+  - id: local/arm_utils
+    name: arm_utils
+    type: code
+    guidelines: >-
+      Utility skill for low-level arm commands. Requires 'command'
+      parameter: 'torque_on', 'torque_off', or 'reboot_arm'. torque_on
+      enables motor torque so the arm holds position. torque_off disables
+      torque so the arm goes limp (for manual positioning). reboot_arm
+      reboots all Dynamixel servos to clear hardware errors.
+    guidelines_when_running: ""
+    inputs:
+      command: str
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/send_picture_via_email
+    name: send_picture_via_email
+    type: code
+    guidelines: >-
+      Use to send an email with the latest view from the robot eyes.
+      Provide a subject and a message body. The view will be automatically
+      attached.
+    guidelines_when_running: ""
+    inputs:
+      subject: str
+      message: str
+      recipient: str
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/navigate_with_vision
+    name: navigate_with_vision
+    type: code
+    guidelines: >-
+      Use when you want the robot to navigate using camera vision and
+      a natural-language instruction (e.g. 'walk to the red chair and
+      stop'). The instruction is sent to the UniNavid cloud service
+      which streams back movement commands until the goal is reached.
+      Requires param 'instruction' (str). Some other examples of
+      instructions are 'move to the nearest sofa and then stop',
+      'follow the human wearing black pants'.
+    guidelines_when_running: ""
+    inputs:
+      instruction: str
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/arm_draw_image_as_waypoints
+    name: arm_draw_image_as_waypoints
+    type: code
+    guidelines: >-
+      Draw an image using the arm! Uses inverse kinematics to trace an
+      image as Cartesian waypoints on a flat surface. Automatically
+      dispatched when arm_mode is set to "draw" (you don't need to call
+      this skill directly — just set arm_mode="draw" when paper is spotted).
+    guidelines_when_running: "Drawing in progress — arm is tracing the image."
+    inputs: {}
+    in_training: false
+    episode_count: 0
+
+  - id: local/hello_mars
+    name: hello_mars
+    type: code
+    guidelines: >-
+      Use for a quick sanity check that custom skills load and run.
+    guidelines_when_running: ""
+    inputs:
+      name: str
+      pause_s: float
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/wave
+    name: wave
+    type: replay
+    directory: /home/jetson1/innate-os/skills/wave
+    guidelines: >-
+      Wave at a person! Use when you detect a human face, when someone
+      arrives or approaches, or when greeting someone. This plays a smooth,
+      recorded wave trajectory that looks natural. Pair with
+      neck_motion=cute_lookup to lift the head and look friendly. No inputs
+      required.
+    guidelines_when_running: "Wave is playing — wait for it to finish."
+    inputs: {}
+    in_training: false
+    episode_count: 0
+
+  - id: innate-os/pick_socks
+    name: pick_socks
+    type: learned
+    directory: /home/jetson1/innate-os/skills/pick_socks
+    guidelines: >-
+      Pick up socks from the ground using a learned policy. Still in
+      training — use only when explicitly asked to pick up socks.
+    guidelines_when_running: "Picking up socks — learned policy running."
+    inputs: {}
+    in_training: true
+    episode_count: 0
