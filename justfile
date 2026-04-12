@@ -18,10 +18,11 @@ mod conductor-ui "conductor-ui/justfile"
 default:
 	@just --list
 
-# OpenAI Whisper (PyTorch) — official `openai-whisper` package, `small` model (~0.5 GiB weights;
-# often ~1 GiB+ RAM with torch). First run downloads into ~/.cache/whisper/.
-# Optional: `just openai-whisper --keep-alive` to keep the model resident.
-# Run as root if needed: `sudo just openai-whisper`.
+# OpenAI Whisper transcription server (PyTorch, `small` model ~0.5 GiB).
+# Starts HTTP server on :8778 — Conductor UI POSTs audio here for transcription.
+#   just openai-whisper                 # start server (default)
+#   just openai-whisper --port 9999     # custom port
+#   just openai-whisper --load-only     # load model + exit (no server)
 openai-whisper *ARGS:
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -34,7 +35,7 @@ openai-whisper *ARGS:
 	"$VENV/bin/pip" install -q -r "$TD/requirements.txt"
 	FILTERED=()
 	for a in {{ARGS}}; do [[ "$a" != "--" ]] && FILTERED+=("$a"); done
-	exec "$VENV/bin/python" "$TD/openai_whisper_mac.py" "${FILTERED[@]}"
+	exec "$VENV/bin/python" "$TD/openai_whisper_mac.py" ${FILTERED[@]+"${FILTERED[@]}"}
 
 # Full local stack: one debug build of all workspace bins Conductor can spawn, then Tauri dev.
 # (Nested `just …::build` mixed release + debug; Conductor expects `target/debug/robot-planner`.)

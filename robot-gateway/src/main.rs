@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use clap::Parser;
 use config::{
     GatewayConfig, ACTION_EXECUTE_SKILL, ACTION_TYPE_EXECUTE_SKILL,
@@ -21,7 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UdpSocket, UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::connect_async;
@@ -56,9 +55,6 @@ struct Args {
     #[arg(long)]
     no_planner: bool,
 
-    /// UDP bind for binary mic PCM from Jetson (`AUD1` + u32 sample_rate LE + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`
-    #[arg(long, env = "ROBOT_GATEWAY_AUDIO_UDP")]
-    ipc_audio_udp: Option<String>,
 }
 
 /// Selects which end-effector body axis must point toward world +Z.
@@ -642,6 +638,18 @@ fn parse_scan_to_sectors(msg: &Value) -> ScanCache {
     cache
 }
 
+/// Replace bare `NaN`, `Infinity`, and `-Infinity` tokens with JSON `null`.
+///
+/// Rosbridge (Python `json.dumps` with `allow_nan=True`) emits these for IEEE-754
+/// special values in `sensor_msgs/LaserScan.ranges` and similar float arrays.
+/// They are not valid JSON, so we normalise them before `serde_json` parsing.
+fn sanitize_rosbridge_json(s: &str) -> String {
+    // Order matters: replace -Infinity before Infinity so we don't leave a stray `-`.
+    s.replace("-Infinity", "null")
+        .replace("Infinity", "null")
+        .replace("NaN", "null")
+}
+
 fn handle_ws_text(
     cfg: &GatewayConfig,
     t: &str,
@@ -662,9 +670,21 @@ fn handle_ws_text(
     let mut text = t.to_string();
     let mut impact: Option<ImpactEvent> = None;
     loop {
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            warn!("rosbridge: invalid JSON ({} bytes), dropping", text.len());
-            return None;
+        let v = match serde_json::from_str::<Value>(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                // Rosbridge emits bare NaN / Infinity / -Infinity for out-of-range
+                // LaserScan readings (and similar). These are valid IEEE-754 but not
+                // valid JSON. Sanitize and retry before giving up.
+                let sanitized = sanitize_rosbridge_json(&text);
+                match serde_json::from_str::<Value>(&sanitized) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        warn!("rosbridge: invalid JSON ({} bytes), dropping", text.len());
+                        return None;
+                    }
+                }
+            }
         };
 
         match v.get("op").and_then(|x| x.as_str()) {
@@ -1568,7 +1588,10 @@ async fn robot_connection_loop(
                                     info!("lidar_map_reset: no lidar_map_reset_service configured — base stopped only");
                                 }
                             }
-                            Err(e) => warn!("bad IPC command JSON: {e}"),
+                            Err(e) => {
+                                let preview: String = cmd_line.chars().take(120).collect();
+                                warn!("bad IPC command JSON ({source}, {} bytes): {e} — {preview:?}", cmd_line.len());
+                            }
                         }
                     }
                     Some(GatewayToRobot::BridgeJson(s)) => {
@@ -1584,42 +1607,17 @@ async fn robot_connection_loop(
     }
 }
 
-/// Mic PCM → same NDJSON line as legacy TCP `audio_chunk` ingest (`channel`: `"audio"`).
-fn broadcast_audio_line(audio_tx: &broadcast::Sender<String>, sample_rate: u64, pcm: &[u8]) {
-    let data = base64::engine::general_purpose::STANDARD.encode(pcm);
-    let out = json!({
-        "channel": "audio",
-        "sample_rate": sample_rate,
-        "data": data,
-    });
-    let Ok(mut line) = serde_json::to_string(&out) else {
-        return;
-    };
-    line.push('\n');
-    let _ = audio_tx.send(line);
-}
-
-/// UDP datagram: `AUD1` + sample rate (u32 LE) + s16le mono bytes, or raw PCM @ 24 kHz.
-fn parse_audio_udp_payload(buf: &[u8]) -> (u64, &[u8]) {
-    if buf.len() >= 10 && buf[..4] == *b"AUD1" {
-        let sr = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        (sr as u64, &buf[8..])
-    } else {
-        (24000, buf)
-    }
-}
 
 async fn handle_ipc_client(
     stream: UnixStream,
     mut broadcast_rx: broadcast::Receiver<String>,
     mut image_rx: broadcast::Receiver<String>,
-    mut audio_rx: broadcast::Receiver<String>,
     mut joints_rx: watch::Receiver<String>,
     mut pose_rx: watch::Receiver<String>,
     mut odom_rx: watch::Receiver<String>,
     mut map_rx: watch::Receiver<String>,
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
-    audio_tx: broadcast::Sender<String>,
+    broadcast_tx: broadcast::Sender<String>,
 ) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -1642,19 +1640,6 @@ async fn handle_ipc_client(
             // Image channel has a tiny capacity — Lagged means stale frames
             // were already dropped; just continue with the newest.
             recv = image_rx.recv() => {
-                match recv {
-                    Ok(msg) => {
-                        if w.write_all(msg.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            // Audio channel — moderate capacity; Lagged means the consumer fell
-            // behind and old chunks were dropped (acceptable for a ring buffer).
-            recv = audio_rx.recv() => {
                 match recv {
                     Ok(msg) => {
                         if w.write_all(msg.as_bytes()).await.is_err() {
@@ -1688,9 +1673,23 @@ async fn handle_ipc_client(
                     Ok(_) => {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            // Intercept audio_chunk ops: re-broadcast as channel:"audio"
+                            // Intercept audio_chunk: re-broadcast as channel:"audio"
                             // so other IPC clients (e.g. brain-rot) receive the raw PCM.
                             // Audio chunks are never forwarded to rosbridge.
+                            if trimmed.contains("\"audio_chunk\"") {
+                                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                    if v.get("op").and_then(|x| x.as_str()) == Some("audio_chunk") {
+                                        let relay = json!({
+                                            "channel": "audio",
+                                            "sample_rate": v.get("sample_rate").cloned().unwrap_or(Value::Null),
+                                            "data": v.get("data").cloned().unwrap_or(Value::Null),
+                                        }).to_string() + "\n";
+                                        let _ = broadcast_tx.send(relay);
+                                        line.clear();
+                                        continue;
+                                    }
+                                }
+                            }
                             // Intercept identify ops: set source for priority tagging.
                             if trimmed.contains("\"identify\"") {
                                 if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -1701,22 +1700,6 @@ async fn handle_ipc_client(
                                             _ => IpcSource::Unknown,
                                         };
                                         info!("IPC client identified as {source}");
-                                        line.clear();
-                                        continue;
-                                    }
-                                }
-                            }
-                            if trimmed.contains("\"audio_chunk\"") {
-                                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                    if v.get("op").and_then(|x| x.as_str()) == Some("audio_chunk") {
-                                        let sr = v.get("sample_rate").and_then(|x| x.as_u64()).unwrap_or(24000);
-                                        if let Some(data_str) = v.get("data").and_then(|x| x.as_str()) {
-                                            if let Ok(pcm) = base64::engine::general_purpose::STANDARD
-                                                .decode(data_str.as_bytes())
-                                            {
-                                                broadcast_audio_line(&audio_tx, sr, &pcm);
-                                            }
-                                        }
                                         line.clear();
                                         continue;
                                     }
@@ -2221,14 +2204,6 @@ async fn main() -> Result<()> {
     if args.no_planner {
         cfg.disable_planner_ipc = true;
     }
-    if let Some(s) = args.ipc_audio_udp {
-        let s = s.trim();
-        cfg.ipc_audio_udp = if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
-        };
-    }
 
     let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
     let skills_cache: SkillsSnapshot = Arc::new(Mutex::new(None));
@@ -2247,43 +2222,9 @@ async fn main() -> Result<()> {
     let (pose_watch_tx, _) = watch::channel::<String>(String::new());
     let (odom_watch_tx, _) = watch::channel::<String>(String::new());
     let (map_watch_tx, _) = watch::channel::<String>(String::new());
-    // Audio channel: ~10 s of 20 ms chunks at 24 kHz.  Lagged consumers simply
-    // miss old chunks — brain-rot maintains its own ring buffer anyway.
-    let (audio_tx, _) = broadcast::channel::<String>(512);
     // Planner channel: drive_status + nav_path events for planner IPC clients.
     let (planner_tx, _) = broadcast::channel::<String>(64);
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<GatewayToRobot>();
-
-    if let Some(ref bind) = cfg.ipc_audio_udp {
-        let bind = bind.clone();
-        let atx = audio_tx.clone();
-        tokio::spawn(async move {
-            let sock = match UdpSocket::bind(&bind).await {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("audio UDP bind {bind}: {e}");
-                    return;
-                }
-            };
-            info!("audio UDP ingest on {bind} (AUD1 + PCM or raw s16le mono @ 24 kHz)");
-            let mut buf = vec![0u8; 65536];
-            loop {
-                let n = match sock.recv_from(&mut buf).await {
-                    Ok((n, _src)) => n,
-                    Err(e) => {
-                        error!("audio UDP recv: {e}");
-                        continue;
-                    }
-                };
-                let payload = &buf[..n];
-                let (sr, pcm) = parse_audio_udp_payload(payload);
-                if pcm.len() < 2 || pcm.len() % 2 != 0 {
-                    continue;
-                }
-                broadcast_audio_line(&atx, sr, pcm);
-            }
-        });
-    }
 
     let self_active_arm = Arc::new(AtomicBool::new(false));
 
@@ -2349,18 +2290,13 @@ async fn main() -> Result<()> {
     } else {
         cfg.ipc_planner.clone()
     };
-    let audio_udp_log = cfg
-        .ipc_audio_udp
-        .as_deref()
-        .unwrap_or("(off)");
     info!(
-        "telemetry IPC on {} | skills IPC on {} | planner IPC on {} | audio UDP {} | robot {}",
-        cfg.ipc_telemetry, cfg.ipc_skills, planner_log, audio_udp_log, cfg.robot_ws_url
+        "telemetry IPC on {} | skills IPC on {} | planner IPC on {} | robot {}",
+        cfg.ipc_telemetry, cfg.ipc_skills, planner_log, cfg.robot_ws_url
     );
 
     let broadcast_tx2 = broadcast_tx.clone();
     let image_tx2 = image_tx.clone();
-    let audio_tx2 = audio_tx.clone();
     let joints_w2 = joints_watch_tx.clone();
     let pose_w2 = pose_watch_tx.clone();
     let odom_w2 = odom_watch_tx.clone();
@@ -2373,14 +2309,13 @@ async fn main() -> Result<()> {
                     info!("telemetry IPC client connected");
                     let rx = broadcast_tx2.subscribe();
                     let img_rx = image_tx2.subscribe();
-                    let aud_rx = audio_tx2.subscribe();
                     let j_rx = joints_w2.subscribe();
                     let p_rx = pose_w2.subscribe();
                     let o_rx = odom_w2.subscribe();
                     let m_rx = map_w2.subscribe();
                     let tx = ws_tx2.clone();
-                    let aud_tx = audio_tx2.clone();
-                    tokio::spawn(handle_ipc_client(stream, rx, img_rx, aud_rx, j_rx, p_rx, o_rx, m_rx, tx, aud_tx));
+                    let bcast_tx = broadcast_tx2.clone();
+                    tokio::spawn(handle_ipc_client(stream, rx, img_rx, j_rx, p_rx, o_rx, m_rx, tx, bcast_tx));
                 }
                 Err(e) => {
                     error!("accept error: {e}");

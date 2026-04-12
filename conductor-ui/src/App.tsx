@@ -987,21 +987,9 @@ export default function App() {
   const [transcriptLog, setTranscriptLog] = useState<TranscriptEntry[]>([]);
   const transcriptMaxEntries = 100;
 
-  // ── Mac mic STT (local Whisper via Tauri) ────────────────────────────────
-  const [micListening, setMicListening] = useState(false);
-  const [micTranscribing, setMicTranscribing] = useState(false);
-  const [whisperReady, setWhisperReady] = useState<boolean | null>(null);
-  const [whisperInfo, setWhisperInfo] = useState<string | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const micContextRef = useRef<AudioContext | null>(null);
-  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
-  const micBufferRef = useRef<Float32Array[]>([]);
-  const micSilenceCountRef = useRef(0);
-  const micSpeakingRef = useRef(false);
-  const MIC_SAMPLE_RATE = 16_000;
-  const MIC_SILENCE_THRESHOLD = 0.015;
-  const MIC_SILENCE_CHUNKS_TO_STOP = 30; // ~30 * 4096/16000 ≈ 7.7s of silence
-  const MIC_MIN_SPEECH_CHUNKS = 3;       // ignore very short bursts
+  // ── yap dictate (live macOS Speech.framework STT) ────────────────────────
+  const [yapRunning, setYapRunning] = useState(false);
+  const [yapAvailable, setYapAvailable] = useState<boolean | null>(null);
 
   // ── Voice stream (raw PCM → brain-rot via gateway audio_chunk) ─────────
   const [voiceStreaming, setVoiceStreaming] = useState(false);
@@ -1649,151 +1637,66 @@ export default function App() {
     }
   }, [brainTtsText]);
 
-  // ── Mac mic: check whisper availability on mount ──────────────────────────
+  // ── yap: check availability on mount ──────────────────────────────────────
   useEffect(() => {
-    invoke<{ ready: boolean; cli: string | null; model: string | null }>("whisper_available")
-      .then((info) => {
-        setWhisperReady(info.ready);
-        if (!info.ready) {
-          const parts: string[] = [];
-          if (!info.cli) parts.push("whisper-cli not found (brew install whisper-cpp)");
-          if (!info.model) parts.push("model not found (download ggml-tiny.en.bin to ~/.cache/whisper/)");
-          setWhisperInfo(parts.join("; "));
-        } else {
-          setWhisperInfo(`${info.cli} + ${info.model}`);
-        }
-      })
-      .catch(() => {
-        setWhisperReady(false);
-        setWhisperInfo("whisper_available check failed");
-      });
+    invoke<boolean>("yap_available")
+      .then((ok) => setYapAvailable(ok))
+      .catch(() => setYapAvailable(false));
   }, []);
 
-  // ── Mac mic: transcribe accumulated buffer via Tauri ──────────────────────
-  const transcribeBuffer = useCallback(async (chunks: Float32Array[]) => {
-    if (chunks.length === 0) return;
-    const totalLen = chunks.reduce((s, c) => s + c.length, 0);
-    if (totalLen < MIC_SAMPLE_RATE * 0.3) return; // too short (<300ms)
-    const merged = new Float32Array(totalLen);
-    let off = 0;
-    for (const c of chunks) { merged.set(c, off); off += c.length; }
-    // float32 → s16le
-    const pcm = new Int16Array(merged.length);
-    for (let i = 0; i < merged.length; i++) {
-      const s = Math.max(-1, Math.min(1, merged[i]));
-      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-    }
-    const bytes = new Uint8Array(pcm.buffer);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    const audioB64 = btoa(binary);
-
-    setMicTranscribing(true);
+  // ── yap dictate: start/stop ─────────────────────────────────────────────
+  const startYap = useCallback(async () => {
     try {
-      const text = await invoke<string>("whisper_transcribe", {
-        audioB64,
-        sampleRate: MIC_SAMPLE_RATE,
-      });
-      if (text && text.length > 0 && connected) {
+      await invoke("yap_start");
+      setYapRunning(true);
+    } catch (e) {
+      setLastError(`yap: ${String(e)}`);
+    }
+  }, []);
+
+  const stopYap = useCallback(async () => {
+    try { await invoke("yap_stop"); } catch { /* ignore */ }
+    setYapRunning(false);
+  }, []);
+
+  const toggleYap = useCallback(() => {
+    if (yapRunning) { void stopYap(); } else { void startYap(); }
+  }, [yapRunning, startYap, stopYap]);
+
+  // Listen for yap transcript events
+  useEffect(() => {
+    let cancelled = false;
+    let unlistenTranscript: (() => void) | undefined;
+    let unlistenStopped: (() => void) | undefined;
+    (async () => {
+      unlistenTranscript = await listen<string>("yap-transcript", (ev) => {
+        if (cancelled) return;
+        const text = ev.payload.trim();
+        if (!text) return;
+        console.log(`[yap] ${text}`);
         setTranscriptLog((prev) => {
-          const next = [...prev, { ts: Date.now(), text: `[mac] ${text}` }];
+          const next = [...prev, { ts: Date.now(), text: `[yap] ${text}` }];
           return next.length > transcriptMaxEntries ? next.slice(-transcriptMaxEntries) : next;
         });
-        const line = JSON.stringify({ op: "chat_in", text });
-        await invoke("gateway_send", { line });
-      }
-    } catch (e) {
-      setLastError(`Whisper: ${String(e)}`);
-    } finally {
-      setMicTranscribing(false);
-    }
+        if (connected) {
+          const line = JSON.stringify({ op: "chat_in", text });
+          invoke("gateway_send", { line }).catch(() => {});
+        }
+        invoke("mac_say", { text }).catch(() => {});
+      });
+      unlistenStopped = await listen("yap-stopped", () => {
+        if (!cancelled) setYapRunning(false);
+      });
+    })();
+    return () => {
+      cancelled = true;
+      unlistenTranscript?.();
+      unlistenStopped?.();
+    };
   }, [connected, transcriptMaxEntries]);
 
-  // ── Mac mic: start/stop ───────────────────────────────────────────────────
-  const stopMicListening = useCallback(() => {
-    micProcessorRef.current?.disconnect();
-    micProcessorRef.current = null;
-    micContextRef.current?.close();
-    micContextRef.current = null;
-    micStreamRef.current?.getTracks().forEach((t) => t.stop());
-    micStreamRef.current = null;
-    micBufferRef.current = [];
-    micSilenceCountRef.current = 0;
-    micSpeakingRef.current = false;
-    setMicListening(false);
-  }, []);
-
-  const startMicListening = useCallback(async () => {
-    if (!whisperReady) {
-      setLastError("Local Whisper not available — " + (whisperInfo ?? "unknown"));
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { sampleRate: MIC_SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true },
-      });
-      micStreamRef.current = stream;
-
-      const ctx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
-      micContextRef.current = ctx;
-      const source = ctx.createMediaStreamSource(stream);
-
-      // ScriptProcessorNode for raw PCM (deprecated but universally supported + simpler than AudioWorklet)
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-      micProcessorRef.current = processor;
-
-      const transcribeBuf = transcribeBuffer;
-
-      processor.onaudioprocess = (e: AudioProcessingEvent) => {
-        const data = e.inputBuffer.getChannelData(0);
-        const copy = new Float32Array(data.length);
-        copy.set(data);
-
-        // Simple energy-based VAD
-        let sum = 0;
-        for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-        const rms = Math.sqrt(sum / data.length);
-
-        if (rms > MIC_SILENCE_THRESHOLD) {
-          micSpeakingRef.current = true;
-          micSilenceCountRef.current = 0;
-          micBufferRef.current.push(copy);
-        } else if (micSpeakingRef.current) {
-          micSilenceCountRef.current++;
-          micBufferRef.current.push(copy);
-          if (micSilenceCountRef.current >= MIC_SILENCE_CHUNKS_TO_STOP) {
-            // Speech ended — transcribe
-            if (micBufferRef.current.length >= MIC_MIN_SPEECH_CHUNKS) {
-              const chunks = micBufferRef.current;
-              micBufferRef.current = [];
-              void transcribeBuf(chunks);
-            } else {
-              micBufferRef.current = [];
-            }
-            micSpeakingRef.current = false;
-            micSilenceCountRef.current = 0;
-          }
-        }
-      };
-
-      source.connect(processor);
-      processor.connect(ctx.destination);
-      setMicListening(true);
-    } catch (e) {
-      setLastError(`Mic access: ${String(e)}`);
-    }
-  }, [whisperReady, whisperInfo, transcribeBuffer]);
-
-  const toggleMicListening = useCallback(() => {
-    if (micListening) {
-      stopMicListening();
-    } else {
-      void startMicListening();
-    }
-  }, [micListening, stopMicListening, startMicListening]);
-
-  // Cleanup mic on unmount
-  useEffect(() => () => { stopMicListening(); }, [stopMicListening]);
+  // Cleanup yap on unmount
+  useEffect(() => () => { invoke("yap_stop").catch(() => {}); }, []);
 
   // ── Voice stream: raw PCM → brain-rot via gateway ──────────────────────
   const stopVoiceStreaming = useCallback(() => {
@@ -4027,18 +3930,24 @@ export default function App() {
             {/* ── Transcript subtitle overlay (center-bottom of 3D viewer) ── */}
             {transcriptLog.length > 0 && (
               <div className="transcript-subtitle-overlay">
-                {transcriptLog.slice(-3).map((e, i) => (
+                {transcriptLog.slice(-3).map((e, i) => {
+                  const display = e.text.startsWith("[yap] ") ? e.text.slice(6)
+                    : e.text.startsWith("[voice] ") ? e.text.slice(8)
+                    : e.text.startsWith("[mac] ") ? e.text.slice(6)
+                    : e.text;
+                  return (
                   <div
                     key={e.ts}
                     className={`transcript-subtitle-line${i === transcriptLog.slice(-3).length - 1 ? " transcript-subtitle-line--latest" : ""}`}
                   >
-                    {e.text}
+                    {display}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
-            {/* ── E-STOP + Free Will (top-right) ── */}
+            {/* ── E-STOP + Free Spirit (top-right) ── */}
             <div className="estop-overlay">
               <div className="estop-overlay__stack">
                 <button
@@ -4063,12 +3972,12 @@ export default function App() {
                   aria-pressed={freeWill}
                   title={
                     freeWill
-                      ? "Free Will on — conductor may continue without pausing for prompts when brain-rot signals ambiguity (when wired)."
-                      : "Free Will off — prefer pausing conductor actuation for user input when brain-rot signals confusion or paper (when wired)."
+                      ? "Free Spirit on — conductor may continue without pausing for prompts when brain-rot signals ambiguity (when wired)."
+                      : "Free Spirit off — prefer pausing conductor actuation for user input when brain-rot signals confusion or paper (when wired)."
                   }
                   onClick={() => setFreeWill((v) => !v)}
                 >
-                  <span className="free-will-btn__label">Free Will</span>
+                  <span className="free-will-btn__label">Free Spirit</span>
                   <span className="free-will-btn__sub">{freeWill ? "on" : "off"}</span>
                 </button>
               </div>
@@ -4091,12 +4000,12 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className={`mac-mic-btn${micListening ? " mac-mic-btn--active" : ""}${micTranscribing ? " mac-mic-btn--busy" : ""}`}
-                    onClick={toggleMicListening}
-                    title={whisperReady === false ? `Whisper not available: ${whisperInfo}` : micListening ? "Stop Mac mic listening" : "Start Mac mic (local Whisper STT)"}
-                    disabled={whisperReady === false}
+                    className={`mac-mic-btn${yapRunning ? " mac-mic-btn--active" : ""}`}
+                    onClick={toggleYap}
+                    title={yapAvailable === false ? "yap not found (brew install yap)" : yapRunning ? "Stop yap dictate" : "Start yap dictate (live macOS STT)"}
+                    disabled={yapAvailable === false}
                   >
-                    {micTranscribing ? "..." : micListening ? "⏹" : "🎙"}
+                    {yapRunning ? "⏹" : "🎙"}
                   </button>
                 </>
               }
@@ -4111,34 +4020,55 @@ export default function App() {
                   Voice streaming to brain-rot (24 kHz PCM)
                 </div>
               )}
-              {micListening && (
+              {yapRunning && (
                 <div className="mac-mic-status">
                   <span className="mac-mic-status__dot" />
-                  Whisper STT (Mac mic){micTranscribing ? " — transcribing…" : ""}
+                  yap dictate (live macOS STT)
                 </div>
               )}
-              {transcriptLog.length === 0 && !micListening && !voiceStreaming ? (
+              {transcriptLog.length === 0 && !yapRunning && !voiceStreaming ? (
                 <p className="brain-trace__empty" style={{ padding: "0.4rem 0.55rem" }}>
                   {connected
-                    ? "Click 🗣 to stream voice to brain-rot, or 🎙 for Whisper STT."
+                    ? "Click 🗣 to stream voice to brain-rot, or 🎙 for yap dictate."
                     : "Connect to telemetry to monitor."}
                 </p>
               ) : (
                 <>
+                  {transcriptLog.length === 0 && (yapRunning || voiceStreaming) && (
+                    <div className="speech-listening-hint">
+                      <span className="speech-listening-hint__dot" />
+                      <span>Listening…</span>
+                      {voiceStreaming && !yapRunning && (
+                        <span className="speech-listening-hint__sub">
+                          Raw audio → brain-rot (no text transcript). Use 🎙 yap for live STT.
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div className="brain-trace__scroll" style={{ flex: 1, overflow: "auto" }}>
-                    {transcriptLog.slice().reverse().map((e, i) => (
+                    {transcriptLog.slice().reverse().map((e, i) => {
+                      const tag = e.text.startsWith("[yap]") ? "yap"
+                        : e.text.startsWith("[voice]") ? "voice"
+                        : e.text.startsWith("[mac]") ? "mac"
+                        : "user";
+                      const display = e.text.startsWith("[yap] ") ? e.text.slice(6)
+                        : e.text.startsWith("[voice] ") ? e.text.slice(8)
+                        : e.text.startsWith("[mac] ") ? e.text.slice(6)
+                        : e.text;
+                      return (
                       <div key={transcriptLog.length - i} className="brain-trace__row brain-trace__row--done">
-                        <span className="brain-trace__agent" data-agent={e.text.startsWith("[mac]") ? "mac" : "user"}>
-                          {e.text.startsWith("[mac]") ? "mac" : "user"}
+                        <span className="brain-trace__agent" data-agent={tag}>
+                          {tag}
                         </span>
                         <span className="brain-trace__event" style={{ flex: 1 }}>
-                          {e.text.startsWith("[mac] ") ? e.text.slice(6) : e.text}
+                          {display}
                         </span>
                         <span className="brain-trace__elapsed">
                           {new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
                         </span>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                   <div className="agent-timeline-overlay__actions">
                     <button type="button" className="agent-timeline-overlay__clear" onClick={() => setTranscriptLog([])}>Clear</button>

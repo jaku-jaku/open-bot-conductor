@@ -1047,8 +1047,50 @@ fn write_wav_header(w: &mut impl Write, pcm_len: u32, sample_rate: u32) -> std::
     Ok(())
 }
 
-/// Transcribe raw PCM audio (s16le mono) using local whisper-cli.
-/// Returns the transcribed text, or an error if whisper-cli is unavailable.
+const WHISPER_SERVER_PORT: u16 = 8778;
+
+/// Try the local OpenAI Whisper HTTP server (`just openai-whisper`) first.
+/// Raw s16le PCM body, sample rate in query string. Returns transcribed text.
+fn try_whisper_server(pcm: &[u8], sr: u32) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{WHISPER_SERVER_PORT}")
+        .parse()
+        .map_err(|e| format!("parse addr: {e}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+        .map_err(|e| format!("connect 127.0.0.1:{WHISPER_SERVER_PORT}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    let content_len = pcm.len();
+    let req = format!(
+        "POST /transcribe?sr={sr} HTTP/1.0\r\nHost: 127.0.0.1:{WHISPER_SERVER_PORT}\r\nContent-Type: application/octet-stream\r\nContent-Length: {content_len}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())
+        .map_err(|e| format!("write req: {e}"))?;
+    stream.write_all(pcm)
+        .map_err(|e| format!("write pcm: {e}"))?;
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp)
+        .map_err(|e| format!("read resp: {e}"))?;
+    let resp_str = String::from_utf8_lossy(&resp);
+    if resp_str.contains(" 200 ") {
+        let body = resp_str.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+        let text = body.trim_start_matches("[BLANK_AUDIO]").trim().to_string();
+        Ok(text)
+    } else {
+        let preview: String = resp_str.chars().take(200).collect();
+        Err(format!("server returned non-200: {preview}"))
+    }
+}
+
+/// Transcribe raw PCM audio (s16le mono).
+/// Tries the local OpenAI Whisper server (`just openai-whisper`, port 8778) first,
+/// then falls back to whisper-cli (whisper-cpp).
 #[tauri::command]
 async fn whisper_transcribe(audio_b64: String, sample_rate: Option<u32>) -> Result<String, String> {
     let sr = sample_rate.unwrap_or(16_000);
@@ -1059,32 +1101,43 @@ async fn whisper_transcribe(audio_b64: String, sample_rate: Option<u32>) -> Resu
         return Ok(String::new());
     }
 
-    let cli = resolve_whisper_cli()
-        .ok_or_else(|| "whisper-cli not found. Install: brew install whisper-cpp".to_string())?;
-    let model = resolve_whisper_model()
-        .ok_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            format!(
-                "Whisper model not found. Download it:\n\
-                 mkdir -p {home}/.cache/whisper && \\\n\
-                 curl -L -o {home}/.cache/whisper/ggml-tiny.en.bin \\\n\
-                   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
-            )
-        })?;
-
-    let tmp_dir = std::env::temp_dir();
-    let wav_path = tmp_dir.join("conductor_mic_input.wav");
-
-    {
-        let mut f = std::fs::File::create(&wav_path)
-            .map_err(|e| format!("create tmp wav: {e}"))?;
-        write_wav_header(&mut f, pcm.len() as u32, sr)
-            .map_err(|e| format!("write wav header: {e}"))?;
-        f.write_all(&pcm)
-            .map_err(|e| format!("write wav pcm: {e}"))?;
-    }
-
     let result = tokio::task::spawn_blocking(move || {
+        // 1) Try OpenAI Whisper HTTP server
+        match try_whisper_server(&pcm, sr) {
+            Ok(text) => return Ok(text),
+            Err(e) => eprintln!("[whisper] server fallthrough: {e}"),
+        }
+
+        // 2) Fallback: whisper-cli (whisper-cpp)
+        let cli = resolve_whisper_cli()
+            .ok_or_else(|| {
+                "Whisper not available. Either:\n\
+                 • Run `just openai-whisper` to start the Whisper server, or\n\
+                 • Install whisper-cpp: brew install whisper-cpp"
+                    .to_string()
+            })?;
+        let model = resolve_whisper_model()
+            .ok_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_default();
+                format!(
+                    "Whisper model not found. Download it:\n\
+                     mkdir -p {home}/.cache/whisper && \\\n\
+                     curl -L -o {home}/.cache/whisper/ggml-tiny.en.bin \\\n\
+                       https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
+                )
+            })?;
+
+        let tmp_dir = std::env::temp_dir();
+        let wav_path = tmp_dir.join("conductor_mic_input.wav");
+        {
+            let mut f = std::fs::File::create(&wav_path)
+                .map_err(|e| format!("create tmp wav: {e}"))?;
+            write_wav_header(&mut f, pcm.len() as u32, sr)
+                .map_err(|e| format!("write wav header: {e}"))?;
+            f.write_all(&pcm)
+                .map_err(|e| format!("write wav pcm: {e}"))?;
+        }
+
         let output = std::process::Command::new(&cli)
             .arg("-m")
             .arg(&model)
@@ -1119,16 +1172,130 @@ async fn whisper_transcribe(audio_b64: String, sample_rate: Option<u32>) -> Resu
     Ok(result)
 }
 
+fn is_whisper_server_up() -> bool {
+    use std::net::TcpStream;
+    use std::time::Duration;
+    if let Ok(addr) = format!("127.0.0.1:{WHISPER_SERVER_PORT}").parse() {
+        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            use std::io::{Read, Write};
+            let req = format!("GET /health HTTP/1.0\r\nHost: 127.0.0.1:{WHISPER_SERVER_PORT}\r\nConnection: close\r\n\r\n");
+            if s.write_all(req.as_bytes()).is_ok() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = vec![0u8; 512];
+                if let Ok(n) = s.read(&mut buf) {
+                    let resp = String::from_utf8_lossy(&buf[..n]);
+                    return resp.contains("200 ");
+                }
+            }
+        }
+    }
+    false
+}
+
 #[tauri::command]
 fn whisper_available() -> Result<serde_json::Value, String> {
+    let server = is_whisper_server_up();
     let cli = resolve_whisper_cli();
     let model = resolve_whisper_model();
-    let ready = cli.is_some() && model.is_some();
+    let ready = server || (cli.is_some() && model.is_some());
     Ok(serde_json::json!({
+        "server": if server { format!("http://127.0.0.1:{WHISPER_SERVER_PORT}") } else { String::new() },
         "cli": cli.map(|p| p.to_string_lossy().to_string()),
         "model": model.map(|p| p.to_string_lossy().to_string()),
         "ready": ready,
     }))
+}
+
+// ---- yap dictate (live macOS Speech.framework transcription) ----
+
+pub struct YapChild {
+    child: Mutex<Option<Child>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+impl Default for YapChild {
+    fn default() -> Self {
+        Self { child: Mutex::new(None), task: Mutex::new(None) }
+    }
+}
+
+fn yap_stop_inner(state: &YapChild) {
+    if let Ok(mut g) = state.task.lock() {
+        if let Some(h) = g.take() { h.abort(); }
+    }
+    if let Ok(mut g) = state.child.lock() {
+        if let Some(mut c) = g.take() { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
+#[tauri::command]
+async fn yap_start(app: AppHandle, state: State<'_, YapChild>) -> Result<(), String> {
+    yap_stop_inner(&*state);
+
+    let mut child = std::process::Command::new("yap")
+        .arg("dictate")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn yap dictate: {e}. Install: brew install yap"))?;
+
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    {
+        let mut g = state.child.lock().map_err(|e| e.to_string())?;
+        *g = Some(child);
+    }
+
+    let handle = tokio::spawn(async move {
+        let reader = StdBufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(text) => {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        let _ = app.emit("yap-transcript", &text);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = app.emit("yap-stopped", ());
+    });
+
+    {
+        let mut g = state.task.lock().map_err(|e| e.to_string())?;
+        *g = Some(handle);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn yap_stop(state: State<'_, YapChild>) -> Result<(), String> {
+    yap_stop_inner(&*state);
+    Ok(())
+}
+
+#[tauri::command]
+fn yap_available() -> bool {
+    std::process::Command::new("which")
+        .arg("yap")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Speak text aloud on the Mac using the `say` command.
+#[tauri::command]
+async fn mac_say(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let _ = std::process::Command::new("say")
+            .arg(&text)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    })
+    .await
+    .map_err(|e| format!("mac_say: {e}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1139,6 +1306,7 @@ pub fn run() {
         .manage(RobotGatewayChild::default())
         .manage(RobotPlannerChild::default())
         .manage(BrainRotChild::default())
+        .manage(YapChild::default())
         .invoke_handler(tauri::generate_handler![
             gateway_connect,
             gateway_send,
@@ -1165,6 +1333,10 @@ pub fn run() {
             brain_rot_status,
             whisper_transcribe,
             whisper_available,
+            mac_say,
+            yap_start,
+            yap_stop,
+            yap_available,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Conductor")
@@ -1181,6 +1353,9 @@ pub fn run() {
                 }
                 if let Some(tp) = app.try_state::<TeleopChild>() {
                     let _ = teleop_stop_inner(&tp);
+                }
+                if let Some(yp) = app.try_state::<YapChild>() {
+                    yap_stop_inner(&yp);
                 }
                 if let Some(gw) = app.try_state::<GatewayState>() {
                     abort_gateway(&gw);

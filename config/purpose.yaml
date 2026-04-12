@@ -3,6 +3,13 @@
 
 version: 1
 
+# When true, the VOICE agent can autonomously invoke ROS skills from the
+# catalog (config/skills.yaml). The LLM's JSON reply gains a "skill" field:
+#   "skill": {"skill_type": "local/arm_utils", "inputs": {"command": "reboot_arm"}} | null
+free_will: true
+# Optional: override path to the skills catalog (default: config/skills.yaml).
+# skills_file: config/skills.yaml
+
 mission:
   statement: >-
     Find a piece of paper on the ground. That is the main purpose: discover

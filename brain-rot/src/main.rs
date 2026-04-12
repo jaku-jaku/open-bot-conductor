@@ -1936,7 +1936,7 @@ async fn handle_voice_result(
                                 }
                             }
 
-                            // Skill dispatch (free will) — LLM requests a ROS skill execution.
+                            // Skill dispatch (Free Spirit) — LLM requests a ROS skill execution.
                             if let Some(skill_obj) = v.get("skill").filter(|x| !x.is_null() && x.is_object()) {
                                 if let Some(ipc_path) = skills_ipc {
                                     let skill_type = skill_obj
@@ -2282,7 +2282,7 @@ async fn main() -> Result<()> {
                 sk
             }
             Err(e) => {
-                warn!("failed to load skills from {}: {e:#} — free will without skill catalog", skills_path.display());
+                warn!("failed to load skills from {}: {e:#} — Free Spirit without skill catalog", skills_path.display());
                 Vec::new()
             }
         }

@@ -79,7 +79,7 @@ impl PurposeFile {
             }
         }
         if self.free_will {
-            lines.push("Free will: ENABLED — you may autonomously invoke skills.".to_string());
+            lines.push("Free Spirit: ENABLED — you may autonomously invoke skills.".to_string());
         }
         if !self.priorities.is_empty() {
             lines.push(String::new());
@@ -104,7 +104,7 @@ pub fn skills_prompt_block(skills: &[SkillEntry]) -> String {
         return String::new();
     }
     let mut lines = Vec::new();
-    lines.push("=== AVAILABLE SKILLS (free will) ===".to_string());
+    lines.push("=== AVAILABLE SKILLS (Free Spirit) ===".to_string());
     lines.push(
         "Set the \"skill\" field in your JSON reply to invoke a skill autonomously. Format:".to_string(),
     );

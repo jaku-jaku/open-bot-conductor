@@ -46,8 +46,6 @@ pub struct GatewayConfig {
     /// When true, do not bind the planner socket — run `robot-planner` separately on `ROBOT_PLANNER_IPC`.
     /// Env: `ROBOT_GATEWAY_NO_PLANNER`; YAML: `ipc.disable_planner: true`.
     pub disable_planner_ipc: bool,
-    /// UDP bind for binary mic PCM (`AUD1` + sample rate + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`.
-    pub ipc_audio_udp: Option<String>,
     /// After brain-rot (telemetry IPC client identified via `{"op":"identify","source":"brain-rot"}`)
     /// sends arm/neck motion, conductor/unknown clients are ignored for this many seconds for those ops.
     /// Env: `ROBOT_GATEWAY_BRAIN_ROT_PRIORITY_SECS`. Set `0` to disable time-based priority.
@@ -100,7 +98,6 @@ struct FileIpc {
     telemetry: Option<String>,
     skills: Option<String>,
     planner: Option<String>,
-    audio_udp: Option<String>,
     #[serde(default)]
     disable_planner: bool,
     brain_rot_priority_secs: Option<f64>,
@@ -134,7 +131,6 @@ impl GatewayConfig {
             ipc_telemetry: "/tmp/rg-telemetry.sock".to_string(),
             ipc_skills: "/tmp/rg-skills.sock".to_string(),
             ipc_planner: "/tmp/rg-planner.sock".to_string(),
-            ipc_audio_udp: None,
             brain_rot_priority_secs: 30.0,
             disable_planner_ipc: false,
             topic_joints: "/mars/arm/state".to_string(),
@@ -193,14 +189,6 @@ impl GatewayConfig {
                 }
                 if ipc.disable_planner {
                     cfg.disable_planner_ipc = true;
-                }
-                if let Some(s) = ipc.audio_udp {
-                    let s = s.trim();
-                    cfg.ipc_audio_udp = if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    };
                 }
                 if let Some(secs) = ipc.brain_rot_priority_secs {
                     cfg.brain_rot_priority_secs = secs.clamp(0.0, 86_400.0);
@@ -317,14 +305,6 @@ impl GatewayConfig {
         }
         if let Ok(s) = std::env::var("ROBOT_PLANNER_IPC") {
             self.ipc_planner = s;
-        }
-        if let Ok(s) = std::env::var("ROBOT_GATEWAY_AUDIO_UDP") {
-            let s = s.trim();
-            self.ipc_audio_udp = if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            };
         }
         if let Ok(s) = std::env::var("ROBOT_GATEWAY_BRAIN_ROT_PRIORITY_SECS") {
             if let Ok(v) = s.trim().parse::<f64>() {
