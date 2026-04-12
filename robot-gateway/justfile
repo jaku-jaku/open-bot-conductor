@@ -1,0 +1,31 @@
+# Rosbridge → local TCP IPC (`robot-gateway`). Invoke: `just robot-gateway::…`
+# From repo root; Cargo workspace must resolve.
+
+[private]
+_default:
+	@just --justfile {{justfile()}} --list robot-gateway
+
+# Build release binary
+build:
+	cd {{justfile_directory()}} && cargo build -p robot-gateway --release
+
+# Debug build
+build-dev:
+	cd {{justfile_directory()}} && cargo build -p robot-gateway
+
+# Run gateway: WebSocket to rws on the robot, IPC on localhost:9842
+# Examples: `just robot-gateway::run 192.168.1.10` → ws://192.168.1.10:9090
+#           `just robot-gateway::run ws://192.168.1.10:9090`
+run robot_ws_url *extra:
+	cd {{justfile_directory()}} && cargo run -p robot-gateway -- --robot-ws-url {{robot_ws_url}} {{extra}}
+
+# Same as `run` but release binary
+launch robot_ws_url *extra:
+	cd {{justfile_directory()}} && cargo run -p robot-gateway --release -- --robot-ws-url {{robot_ws_url}} {{extra}}
+
+# Lint
+check:
+	cd {{justfile_directory()}} && cargo check -p robot-gateway
+
+clippy:
+	cd {{justfile_directory()}} && cargo clippy -p robot-gateway -- -D warnings

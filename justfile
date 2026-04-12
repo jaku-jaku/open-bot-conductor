@@ -1,4 +1,4 @@
-# Project tasks. Submodules: `just --list` (see `teleop::…`, `robot-gateway::…`).
+# Project tasks. Submodules: `just --list` (see `teleop::…`, `robot-gateway::…`, `conductor-ui::…`).
 
 # Leader arm UDP sender — `teleop::launch`, `teleop::launch-device`, `teleop::list-usb`
 mod teleop "teleop/justfile"
@@ -6,8 +6,15 @@ mod teleop "teleop/justfile"
 # Rosbridge client → local TCP IPC for conductor / Tauri
 mod robot-gateway "robot-gateway/justfile"
 
+# Tauri UI → connects to robot-gateway IPC (127.0.0.1:9842)
+mod conductor-ui "conductor-ui/justfile"
+
 default:
 	@just --list
+
+# Tauri UI (same as `just conductor-ui::dev`). Use this if you prefer not typing `::`.
+conductor-ui-dev:
+	cd conductor-ui && env -u CI npm run tauri dev
 
 # Install Rust via rustup (stable toolchain). Skips if rustc is already on PATH.
 install-rust:

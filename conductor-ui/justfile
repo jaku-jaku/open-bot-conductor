@@ -1,0 +1,26 @@
+# Tauri telemetry UI — from repo root: `just conductor-ui::dev` or `just conductor-ui-dev`
+# Use `source_directory()` so `cd` targets this folder when the file is loaded via `mod` (not repo root).
+
+[private]
+_default:
+	@just --justfile {{justfile()}} --list conductor-ui
+
+# Install npm deps
+install:
+	cd {{source_directory()}} && npm install
+
+# Build `leader-arm-sender` into repo `target/debug/` (dev; no `--release`). Run from repo: `just conductor-ui::build-teleop`
+build-teleop:
+	cd {{source_directory()}}/.. && cargo build -p teleop
+
+# Dev (Vite + Tauri). Unset CI — some shells set CI=1 which breaks the Tauri CLI.
+dev:
+	cd {{source_directory()}} && env -u CI npm run tauri dev
+
+# Production web build only
+build-web:
+	cd {{source_directory()}} && npm run build
+
+# Full Tauri release build
+build:
+	cd {{source_directory()}} && env -u CI npm run tauri build

@@ -1,0 +1,25 @@
+# Shared defaults for robot-gateway (Rust) and conductor-ui (Tauri).
+# Paths are relative to the repo root when you run `cargo run` / `npm run tauri dev` from there.
+
+robot_ws_url: ws://127.0.0.1:9090
+
+# Local TCP IPC: NDJSON lines. conductor-ui connects to these host:ports.
+ipc:
+  # Telemetry + fire-and-forget commands (cmd_vel, arm_joint_state); server pushes ros topics as NDJSON.
+  telemetry: "127.0.0.1:9842"
+  # Request/reply: one JSON line in, one JSON line out (skills cache, call_service, send_action_goal).
+  # Discovery (needs rosapi next to rosbridge): {"op":"list_topics","id":"1"} | list_services | list_nodes
+  skills: "127.0.0.1:9843"
+
+topics:
+  joints: /mars/arm/state
+  map: /map
+  images:
+    - /mars/main_camera/left/image_raw/compressed
+    - /mars/arm/image_raw/compressed
+  cmd_vel: /cmd_vel
+  arm_commands: /mars/arm/commands2
+  # Set to null or omit if unused.
+  amcl_pose: /amcl_pose
+  # brain_messages/AvailableSkills — cached for the skills IPC port.
+  available_skills: /brain/available_skills
