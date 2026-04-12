@@ -110,17 +110,19 @@ function formatJsonMaybe(raw: string): string {
   }
 }
 
-// Migrate stale TCP addresses from localStorage to new Unix socket / updated defaults.
+// Migrate stale TCP/hostname addresses from localStorage to Unix socket defaults.
+// Previous versions used TCP (e.g. "127.0.0.1:9842", "localhost:9842"); current
+// telemetry + skills IPC uses Unix sockets.  Any value that doesn't look like an
+// absolute file path is considered stale and removed so the default kicks in.
 (function migrateIpcDefaults() {
   try {
-    const migrations: Record<string, string> = {
+    const sockDefaults: Record<string, string> = {
       conductor_ipc_telemetry: "/tmp/rg-telemetry.sock",
       conductor_ipc_skills: "/tmp/rg-skills.sock",
-      conductor_ipc_planner: "127.0.0.1:9845",
     };
-    for (const [key, newDefault] of Object.entries(migrations)) {
-      const v = localStorage.getItem(key);
-      if (v != null && /^\d+\.\d+\.\d+\.\d+:\d+$/.test(v.trim()) && v.trim() !== newDefault) {
+    for (const [key] of Object.entries(sockDefaults)) {
+      const v = localStorage.getItem(key)?.trim();
+      if (v != null && !v.startsWith("/")) {
         localStorage.removeItem(key);
       }
     }
@@ -2681,6 +2683,7 @@ export default function App() {
         ipcPlanner: rgIpcPlanner.trim() || null,
         noPlanner: rgGatewayNoPlanner || null,
       });
+      syncIpcAddrsFromGatewayCard();
       await pollServiceProcesses();
     } catch (e) {
       setLastError(String(e));
@@ -2695,6 +2698,7 @@ export default function App() {
     rgIpcPlanner,
     rgGatewayNoPlanner,
     pollServiceProcesses,
+    syncIpcAddrsFromGatewayCard,
   ]);
 
   const stopRobotGateway = useCallback(async () => {
@@ -3174,7 +3178,7 @@ export default function App() {
             {(!connected || leftSvcDetailsOpen.client) && (
             <>
             <label className="cc-field">
-              <span>Gateway IPC (host:port)</span>
+              <span>Gateway IPC (socket path)</span>
               <input
                 type="text"
                 value={addr}
@@ -3182,12 +3186,12 @@ export default function App() {
                 disabled={connected}
                 autoComplete="off"
                 spellCheck={false}
+                placeholder="/tmp/rg-telemetry.sock"
               />
             </label>
             <p className="cc-card__hint">
-              Start <code className="app__code">robot-gateway</code> first, then connect here. Use{" "}
-              <strong>Match gateway binds</strong> to copy telemetry + skills ports from the robot-gateway
-              card (left).
+              Start <code className="app__code">robot-gateway</code> first, then connect here.
+              The address is auto-synced when you start the gateway.
             </p>
             </>
             )}
@@ -5056,7 +5060,7 @@ export default function App() {
         </p>
         <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: "0.5rem" }}>
           <label>
-            Control (host:port)
+            Control (socket path)
             <input
               type="text"
               value={brainRotAddr}
@@ -5357,7 +5361,7 @@ export default function App() {
           style={{ alignItems: "flex-end", marginBottom: "0.75rem", flexWrap: "wrap" }}
         >
           <label>
-            Skills IPC (host:port)
+            Skills IPC (socket path)
             <input
               type="text"
               value={skillsAddr}
