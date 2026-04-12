@@ -10,10 +10,14 @@ ipc:
   # Unix sockets for local IPC (NDJSON lines). No port conflicts, lower latency than TCP loopback.
   # Telemetry + fire-and-forget commands (cmd_vel, arm_joint_state); server pushes ros topics as NDJSON.
   telemetry: "/tmp/rg-telemetry.sock"
+  # After brain-rot sends arm/neck motion (identified via {"op":"identify","source":"brain-rot"}),
+  # Conductor UI arm/neck/self_active_arm lines are ignored for this many seconds. 0 = no time-based priority.
+  brain_rot_priority_secs: 30.0
   # Optional: UDP bind for mic PCM from Jetson (binary AUD1 + s16le). Empty / omit = off.
   # On the robot set env ROBOT_GATEWAY_AUDIO_UDP=<laptop_ip>:9850 (same port) so micro_input sends here.
   # audio_udp: "0.0.0.0:9850"
-  # Request/reply: one JSON line in, one JSON line out (skills cache, call_service, send_action_goal).
+  # Request/reply: one JSON line in, one JSON line out (skills cache, call_service, send_action_goal,
+  # start_drawing_skill → innate-os ExecuteSkill for arm drawing).
   # Discovery (needs rosapi next to rosbridge): {"op":"list_topics","id":"1"} | list_services | list_nodes
   skills: "/tmp/rg-skills.sock"
   # Planner IPC is served by the standalone `robot-planner` process (TCP 127.0.0.1:9845).

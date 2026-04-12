@@ -6,6 +6,7 @@ import { parse } from "yaml";
 import characterYamlRaw from "../../config/character.yaml?raw";
 import rulesYamlRaw from "../../config/rules.yaml?raw";
 import skillsYamlRaw from "../../config/skills.yaml?raw";
+import purposeYamlRaw from "../../config/purpose.yaml?raw";
 import memoryYamlRaw from "../../config/memory.yaml?raw";
 
 /* ── Character ────────────────────────────────────────────────── */
@@ -81,6 +82,23 @@ export type SkillsConfig = {
   skills: SkillDef[];
 };
 
+/* ── Purpose ─────────────────────────────────────────────────── */
+
+export type PurposePriority = {
+  id: string;
+  label: string;
+  description: string;
+};
+
+export type PurposeConfig = {
+  version: number;
+  mission: {
+    statement: string;
+    primary_goal: string;
+  };
+  priorities: PurposePriority[];
+};
+
 /* ── Memory ───────────────────────────────────────────────────── */
 
 export type MemoryEntry = {
@@ -112,4 +130,5 @@ function safeParse<T>(raw: string, label: string): T | null {
 export const CHARACTER = safeParse<CharacterConfig>(characterYamlRaw, "character.yaml");
 export const RULES = safeParse<RulesConfig>(rulesYamlRaw, "rules.yaml");
 export const SKILLS = safeParse<SkillsConfig>(skillsYamlRaw, "skills.yaml");
+export const PURPOSE = safeParse<PurposeConfig>(purposeYamlRaw, "purpose.yaml");
 export const MEMORY = safeParse<MemoryConfig>(memoryYamlRaw, "memory.yaml");

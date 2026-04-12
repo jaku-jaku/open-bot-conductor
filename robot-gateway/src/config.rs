@@ -1,5 +1,13 @@
 //! Defaults aligned with innate-os / brain_client launch topics.
 
+/// ROS 2 action name registered by innate-os `skills_action_server`.
+pub const ACTION_EXECUTE_SKILL: &str = "execute_skill";
+/// Rosbridge `action_type` for [`ACTION_EXECUTE_SKILL`] (`brain_messages/action/ExecuteSkill`).
+pub const ACTION_TYPE_EXECUTE_SKILL: &str = "brain_messages/action/ExecuteSkill";
+/// Code skill ID when `arm_draw_image_as_waypoints.py` lives under `$INNATE_OS_ROOT/skills/`
+/// (see innate-os `skills_action_server._compute_skill_id`).
+pub const INTERNAL_SKILL_ID_DRAW_IMAGE_WAYPOINTS: &str = "innate-os/arm_draw_image_as_waypoints";
+
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -40,6 +48,10 @@ pub struct GatewayConfig {
     pub disable_planner_ipc: bool,
     /// UDP bind for binary mic PCM (`AUD1` + sample rate + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`.
     pub ipc_audio_udp: Option<String>,
+    /// After brain-rot (telemetry IPC client identified via `{"op":"identify","source":"brain-rot"}`)
+    /// sends arm/neck motion, conductor/unknown clients are ignored for this many seconds for those ops.
+    /// Env: `ROBOT_GATEWAY_BRAIN_ROT_PRIORITY_SECS`. Set `0` to disable time-based priority.
+    pub brain_rot_priority_secs: f64,
     pub topic_joints: String,
     pub topic_map: String,
     /// All compressed image topics to subscribe to (comma-separated in `ROBOT_TOPIC_IMAGES`).
@@ -91,6 +103,7 @@ struct FileIpc {
     audio_udp: Option<String>,
     #[serde(default)]
     disable_planner: bool,
+    brain_rot_priority_secs: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +135,7 @@ impl GatewayConfig {
             ipc_skills: "/tmp/rg-skills.sock".to_string(),
             ipc_planner: "/tmp/rg-planner.sock".to_string(),
             ipc_audio_udp: None,
+            brain_rot_priority_secs: 30.0,
             disable_planner_ipc: false,
             topic_joints: "/mars/arm/state".to_string(),
             topic_map: "/map".to_string(),
@@ -187,6 +201,9 @@ impl GatewayConfig {
                     } else {
                         Some(s.to_string())
                     };
+                }
+                if let Some(secs) = ipc.brain_rot_priority_secs {
+                    cfg.brain_rot_priority_secs = secs.clamp(0.0, 86_400.0);
                 }
             }
             if let Some(t) = file.topics {
@@ -308,6 +325,11 @@ impl GatewayConfig {
             } else {
                 Some(s.to_string())
             };
+        }
+        if let Ok(s) = std::env::var("ROBOT_GATEWAY_BRAIN_ROT_PRIORITY_SECS") {
+            if let Ok(v) = s.trim().parse::<f64>() {
+                self.brain_rot_priority_secs = v.clamp(0.0, 86_400.0);
+            }
         }
         if let Ok(s) = std::env::var("ROBOT_GATEWAY_NO_PLANNER") {
             let s = s.trim().to_lowercase();

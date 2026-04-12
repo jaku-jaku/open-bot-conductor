@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
-use config::GatewayConfig;
+use config::{
+    GatewayConfig, ACTION_EXECUTE_SKILL, ACTION_TYPE_EXECUTE_SKILL,
+    INTERNAL_SKILL_ID_DRAW_IMAGE_WAYPOINTS,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -192,6 +195,9 @@ enum SkillsRequest {
         action_type: String,
         goal: Value,
     },
+    /// Start the innate-os drawing code skill ([`INTERNAL_SKILL_ID_DRAW_IMAGE_WAYPOINTS`]) via the same action as `send_action_goal`.
+    #[serde(rename = "start_drawing_skill")]
+    StartDrawingSkill { id: String },
     /// All topic names and types (requires `rosapi` + rosbridge on the robot).
     ListTopics { id: String },
     /// All service names.
@@ -202,11 +208,11 @@ enum SkillsRequest {
     ///
     /// Actions before the reply is sent:
     ///   1. Aborts any active `drive_to_target` path follower.
-    ///   2. Disables IPC arm commands (`self_active_arm = false`).
-    ///   3. Sends a zero-velocity `cmd_vel` to the robot via rosbridge.
+    ///   2. Sends a zero-velocity `cmd_vel` to the robot via rosbridge.
     ///
     /// After that, a background task calls `/brain/estop` (innate-os `brain_client`) so
-    /// running skills cancel and the arm torque-off path runs; failures are logged only.
+    /// running skills cancel and mobility cmd_vel is zeroed from Python; failures are logged only.
+    /// Arm IPC and forearm torque are left unchanged so the arm stays powered and controllable.
     ///
     /// Reply: `{ "id": "…", "ok": true }` unless the rosbridge channel is closed
     /// (`"ok": false`, `"error": "robot channel closed"`).
@@ -234,9 +240,6 @@ impl std::fmt::Display for IpcSource {
         }
     }
 }
-
-/// brain-rot arm commands preempt conductor/unknown sources for this duration.
-const BRAIN_ROT_ARM_PRIORITY_SECS: f64 = 5.0;
 
 enum GatewayToRobot {
     IpcLine { line: String, source: IpcSource },
@@ -1081,10 +1084,10 @@ async fn robot_connection_loop(
     let mut scan_cache = ScanCache::default();
     let mut odom_vel_cache = OdomVelCache::default();
 
-    // Priority: timestamp of last arm-related command from brain-rot.
-    // While brain-rot is actively commanding the arm, lower-priority sources
-    // (conductor, unknown) are suppressed.
-    let mut last_brain_rot_arm_at: Option<std::time::Instant> = None;
+    // Priority: timestamp of last arm/neck motion (or self_active_arm enable) from brain-rot.
+    // While within `cfg.brain_rot_priority_secs`, conductor/unknown telemetry ops are suppressed.
+    let mut last_brain_rot_priority_at: Option<std::time::Instant> = None;
+    let pri_secs = cfg_arc.brain_rot_priority_secs;
 
     // In-process IK solver — no external Python node required.
     kinematics::log_rest_pose();
@@ -1137,10 +1140,11 @@ async fn robot_connection_loop(
             cmd = ws_rx.recv() => {
                 match cmd {
                     Some(GatewayToRobot::IpcLine { line: cmd_line, source }) => {
-                        let brain_rot_has_priority = source != IpcSource::BrainRot
+                        let brain_rot_has_priority = pri_secs > 0.0
+                            && source != IpcSource::BrainRot
                             && source != IpcSource::Internal
-                            && last_brain_rot_arm_at
-                                .map(|t| t.elapsed().as_secs_f64() < BRAIN_ROT_ARM_PRIORITY_SECS)
+                            && last_brain_rot_priority_at
+                                .map(|t| t.elapsed().as_secs_f64() < pri_secs)
                                 .unwrap_or(false);
 
                         match serde_json::from_str::<IpcCommand>(&cmd_line) {
@@ -1157,7 +1161,7 @@ async fn robot_connection_loop(
                             }
                             Ok(IpcCommand::ArmCartesian { x, y, z, up_axis }) => {
                                 if source == IpcSource::BrainRot {
-                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                    last_brain_rot_priority_at = Some(std::time::Instant::now());
                                 } else if brain_rot_has_priority {
                                     debug!("arm_cartesian from {source} dropped (brain-rot has priority)");
                                     continue;
@@ -1220,7 +1224,7 @@ async fn robot_connection_loop(
                                 x, y, z, base_x, base_y, base_theta, up_axis,
                             }) => {
                                 if source == IpcSource::BrainRot {
-                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                    last_brain_rot_priority_at = Some(std::time::Instant::now());
                                 } else if brain_rot_has_priority {
                                     debug!("arm_cartesian_world from {source} dropped (brain-rot has priority)");
                                     continue;
@@ -1293,7 +1297,7 @@ async fn robot_connection_loop(
                             }
                             Ok(IpcCommand::ArmJointState { position }) => {
                                 if source == IpcSource::BrainRot {
-                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                    last_brain_rot_priority_at = Some(std::time::Instant::now());
                                 } else if brain_rot_has_priority {
                                     debug!("arm_joint_state from {source} dropped (brain-rot has priority)");
                                     continue;
@@ -1318,7 +1322,9 @@ async fn robot_connection_loop(
                             }
                             Ok(IpcCommand::SelfActiveArm { enabled }) => {
                                 if source == IpcSource::BrainRot {
-                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                    if enabled {
+                                        last_brain_rot_priority_at = Some(std::time::Instant::now());
+                                    }
                                     self_active_arm.store(enabled, Ordering::Relaxed);
                                     info!("IPC self_active_arm = {enabled} from {source}");
                                 } else if brain_rot_has_priority {
@@ -1353,6 +1359,12 @@ async fn robot_connection_loop(
                                 }
                             }
                             Ok(IpcCommand::NeckJointState { angle_deg }) => {
+                                if source == IpcSource::BrainRot {
+                                    last_brain_rot_priority_at = Some(std::time::Instant::now());
+                                } else if brain_rot_has_priority {
+                                    debug!("neck_joint_state from {source} dropped (brain-rot has priority)");
+                                    continue;
+                                }
                                 match write_neck_position(&mut write, &cfg, angle_deg).await {
                                     Ok(()) => {
                                         info!(
@@ -1723,6 +1735,45 @@ async fn handle_ipc_client(
     }
 }
 
+/// `send_action_goal` with a 300s timeout (matches `SendActionGoal` / innate-os long-running skills).
+async fn skills_ipc_send_action_goal(
+    correlation_id: String,
+    pending: &PendingReplies,
+    ws_tx: &mpsc::UnboundedSender<GatewayToRobot>,
+    action: &str,
+    action_type: &str,
+    goal: Value,
+) -> Value {
+    let rid = format!("ipc_{}", uuid::Uuid::new_v4());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pending.lock().unwrap().insert(rid.clone(), tx);
+    let ag = rosbridge::send_action_goal(&rid, action, action_type, goal);
+    match serde_json::to_string(&ag) {
+        Err(e) => {
+            pending.lock().unwrap().remove(&rid);
+            json!({"id": correlation_id, "ok": false, "error": e.to_string()})
+        }
+        Ok(call_json) => {
+            if ws_tx.send(GatewayToRobot::BridgeJson(call_json)).is_err() {
+                pending.lock().unwrap().remove(&rid);
+                json!({"id": correlation_id, "ok": false, "error": "robot channel closed"})
+            } else {
+                match timeout(Duration::from_secs(300), rx).await {
+                    Ok(Ok(ros)) => json!({"id": correlation_id, "ok": true, "ros": ros}),
+                    Ok(Err(_)) => {
+                        pending.lock().unwrap().remove(&rid);
+                        json!({"id": correlation_id, "ok": false, "error": "reply dropped"})
+                    }
+                    Err(_) => {
+                        pending.lock().unwrap().remove(&rid);
+                        json!({"id": correlation_id, "ok": false, "error": "timeout"})
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn skills_ipc_rosbridge_call(
     correlation_id: String,
     pending: &PendingReplies,
@@ -1766,7 +1817,6 @@ async fn handle_skills_client(
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
     drive_handle: DriveHandle,
-    self_active_arm: Arc<AtomicBool>,
 ) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -1848,34 +1898,21 @@ async fn handle_skills_client(
                 action_type,
                 goal,
             } => {
-                let rid = format!("ipc_{}", uuid::Uuid::new_v4());
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                pending.lock().unwrap().insert(rid.clone(), tx);
-                let ag = rosbridge::send_action_goal(&rid, &action, &action_type, goal);
-                match serde_json::to_string(&ag) {
-                    Err(e) => {
-                        pending.lock().unwrap().remove(&rid);
-                        json!({"id": id, "ok": false, "error": e.to_string()})
-                    }
-                    Ok(call_json) => {
-                        if ws_tx.send(GatewayToRobot::BridgeJson(call_json)).is_err() {
-                            pending.lock().unwrap().remove(&rid);
-                            json!({"id": id, "ok": false, "error": "robot channel closed"})
-                        } else {
-                            match timeout(Duration::from_secs(300), rx).await {
-                                Ok(Ok(ros)) => json!({"id": id, "ok": true, "ros": ros}),
-                                Ok(Err(_)) => {
-                                    pending.lock().unwrap().remove(&rid);
-                                    json!({"id": id, "ok": false, "error": "reply dropped"})
-                                }
-                                Err(_) => {
-                                    pending.lock().unwrap().remove(&rid);
-                                    json!({"id": id, "ok": false, "error": "timeout"})
-                                }
-                            }
-                        }
-                    }
-                }
+                skills_ipc_send_action_goal(id, &pending, &ws_tx, &action, &action_type, goal).await
+            }
+            SkillsRequest::StartDrawingSkill { id } => {
+                skills_ipc_send_action_goal(
+                    id,
+                    &pending,
+                    &ws_tx,
+                    ACTION_EXECUTE_SKILL,
+                    ACTION_TYPE_EXECUTE_SKILL,
+                    json!({
+                        "skill_type": INTERNAL_SKILL_ID_DRAW_IMAGE_WAYPOINTS,
+                        "inputs": "{}"
+                    }),
+                )
+                .await
             }
             SkillsRequest::EStop { id } => {
                 // 1. Abort any active drive-to-target path follower.
@@ -1884,18 +1921,16 @@ async fn handle_skills_client(
                     h.abort();
                     info!("estop: drive_to_target aborted");
                 }
-                // 2. Disable IPC arm commands so brain-rot can't move the arm.
-                self_active_arm.store(false, Ordering::Relaxed);
-                // 3. Publish a zero-velocity cmd_vel to the robot.
+                // 2. Publish a zero-velocity cmd_vel to the robot (base stop only; arm IPC unchanged).
                 let stop_cmd = r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string();
                 if ws_tx.send(GatewayToRobot::IpcLine { line: stop_cmd, source: IpcSource::Internal }).is_err() {
                     warn!("estop: ws_tx channel closed");
                     json!({"id": id, "ok": false, "error": "robot channel closed"})
                 } else {
-                    info!("estop: zero cmd_vel sent, arm disabled");
-                    // 4. innate-os `brain_client` exposes `/brain/estop` (std_srvs/Trigger): cancel
-                    // skills, zero cmd_vel from Python, torque-off arm — without this, running
-                    // skills can keep publishing after gateway stops IPC.
+                    info!("estop: zero cmd_vel sent (base stop)");
+                    // 3. innate-os `brain_client` exposes `/brain/estop` (std_srvs/Trigger): cancel
+                    // skills and zero cmd_vel from Python — without this, running skills can keep
+                    // publishing after the gateway cmd_vel.
                     let ws_brain = ws_tx.clone();
                     let pend_brain = pending.clone();
                     tokio::spawn(async move {
@@ -2362,7 +2397,6 @@ async fn main() -> Result<()> {
     let pend3 = pending.clone();
     let cache3 = skills_cache.clone();
     let drive3 = drive_handle.clone();
-    let sa3 = self_active_arm.clone();
     tokio::spawn(async move {
         loop {
             match skills_listener.accept().await {
@@ -2372,8 +2406,7 @@ async fn main() -> Result<()> {
                     let p = pend3.clone();
                     let c = cache3.clone();
                     let dh = drive3.clone();
-                    let sa = sa3.clone();
-                    tokio::spawn(handle_skills_client(stream, tx, p, c, dh, sa));
+                    tokio::spawn(handle_skills_client(stream, tx, p, c, dh));
                 }
                 Err(e) => {
                     error!("skills accept error: {e}");

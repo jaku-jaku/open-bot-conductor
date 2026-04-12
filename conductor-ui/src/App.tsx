@@ -26,6 +26,7 @@ import {
   CHARACTER,
   RULES,
   SKILLS,
+  PURPOSE,
   MEMORY,
   configParseError,
 } from "./personalityConfig";
@@ -65,7 +66,7 @@ const SKILLS_PALETTE: SkillInfo[] = [
   { id: "local/arm_move_to_xyz", name: "arm_move_to_xyz", type: "code", guidelines: "Move arm end-effector to Cartesian (x,y,z) in meters.", inputs_json: '{"x":"float","y":"float","z":"float","roll":"float","pitch":"float","yaw":"float","duration":"int"}' },
   { id: "local/arm_circle_motion", name: "arm_circle_motion", type: "code", guidelines: "Trace a circle in YZ plane.", inputs_json: '{"center_x":"float","center_y":"float","center_z":"float","radius":"float","num_loops":"int","points_per_loop":"int","duration_per_point":"float"}' },
   { id: "local/arm_utils", name: "arm_utils", type: "code", guidelines: "Low-level arm: torque_on, torque_off, reboot_arm.", inputs_json: '{"command":"str"}' },
-  { id: "local/arm_draw_image_as_waypoints", name: "arm_draw_image_as_waypoints", type: "code", guidelines: "Draw an image as arm waypoints.", inputs_json: '{}' },
+  { id: "innate-os/arm_draw_image_as_waypoints", name: "arm_draw_image_as_waypoints", type: "code", guidelines: "Draw an image as arm waypoints.", inputs_json: '{}' },
   { id: "innate-os/head_emotion", name: "head_emotion", type: "code", guidelines: "Express emotion via head tilt.", inputs_json: '{"emotion":"str","repeat":"int"}' },
   { id: "innate-os/navigate_to_position", name: "navigate_to_position", type: "code", guidelines: "Navigate to (x,y,theta) in radians.", inputs_json: '{"x":"float","y":"float","theta":"float","local_frame":"bool"}' },
   { id: "innate-os/navigate_with_vision", name: "navigate_with_vision", type: "code", guidelines: "Vision-guided navigation with natural language.", inputs_json: '{"instruction":"str"}' },
@@ -621,6 +622,45 @@ function drawNavOverlay(
   }
 }
 
+function sniffExtFromImageBytes(buf: ArrayBuffer): string {
+  const u = new Uint8Array(buf);
+  if (u.length >= 2 && u[0] === 0xff && u[1] === 0xd8) return "jpg";
+  if (u.length >= 4 && u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47) return "png";
+  if (
+    u.length >= 6 &&
+    u[0] === 0x47 &&
+    u[1] === 0x49 &&
+    u[2] === 0x46 &&
+    u[3] === 0x38 &&
+    (u[4] === 0x37 || u[4] === 0x39) &&
+    u[5] === 0x61
+  ) {
+    return "gif";
+  }
+  if (
+    u.length >= 12 &&
+    u[0] === 0x52 &&
+    u[1] === 0x49 &&
+    u[2] === 0x46 &&
+    u[3] === 0x46 &&
+    u[8] === 0x57 &&
+    u[9] === 0x45 &&
+    u[10] === 0x42 &&
+    u[11] === 0x50
+  ) {
+    return "webp";
+  }
+  return "bin";
+}
+
+function topicToFilenameStem(topic: string): string {
+  const t = topic
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return t.length > 0 ? t.slice(0, 80) : "frame";
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
    Widget — draggable, resizable, collapsible overlay panel for the 3D stage.
    Each instance starts at a CSS-anchored position (via posClass) and switches
@@ -636,6 +676,7 @@ function Widget({
   minW = 120,
   minH = 60,
   defaultOpen = true,
+  showResizeHandle = true,
   posClass,
   children,
   className,
@@ -647,6 +688,8 @@ function Widget({
   minW?: number;
   minH?: number;
   defaultOpen?: boolean;
+  /** When false, the panel has no corner resize grip (e.g. inner content is resizable instead). */
+  showResizeHandle?: boolean;
   posClass?: string;
   children: React.ReactNode;
   className?: string;
@@ -731,7 +774,7 @@ function Widget({
         </button>
       </div>
       {open && <div className="widget__body">{children}</div>}
-      {open && <div className="widget__resize" onMouseDown={onResizeDown} />}
+      {open && showResizeHandle && <div className="widget__resize" onMouseDown={onResizeDown} />}
     </div>
   );
 }
@@ -765,6 +808,8 @@ export default function App() {
   const [cameraFeeds, setCameraFeeds] = useState<Record<string, string>>({});
   /** topic → measured update rate (Hz), rolling window */
   const [cameraHz, setCameraHz] = useState<Record<string, number>>({});
+  const [cameraSaveBusy, setCameraSaveBusy] = useState<string | null>(null);
+  const [cameraSaveToast, setCameraSaveToast] = useState<string | null>(null);
   const mapCanvasRef = useRef<HTMLCanvasElement>(null);
   /** Last received OccupancyGrid msg — retained so the robot marker can be redrawn on new poses. */
   const lastMapMsgRef = useRef<Record<string, unknown> | null>(null);
@@ -913,6 +958,17 @@ export default function App() {
   /** `brain-rot` control req-rep socket (default <code className="mono">/tmp/br-control.sock</code>). */
   const [brainRotAddr, setBrainRotAddr] = useState("/tmp/br-control.sock");
   const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
+  /** When true, conductor may continue actuation without pausing for user prompts (e.g. confusion/paper handling). */
+  const [freeWill, setFreeWill] = useState(() => {
+    try {
+      const v = localStorage.getItem("conductor_free_will");
+      if (v === "1") return true;
+      if (v === "0") return false;
+    } catch {
+      /* ignore */
+    }
+    return false;
+  });
 
   // ── AI agent timeline (brain_trace channel from brain-rot → gateway) ──────
   type BrainTraceEntry = {
@@ -989,7 +1045,9 @@ export default function App() {
   const serviceLogIdRef = useRef(0);
   const logViewportRef = useRef<HTMLDivElement>(null);
   const [logPanelOpen, setLogPanelOpen] = useState(true);
-  const [logTab, setLogTab] = useState<"logs" | "timeline" | "personality" | "skills">("logs");
+  const [logTab, setLogTab] = useState<
+    "logs" | "timeline" | "personality" | "skills" | "purpose"
+  >("logs");
   const [servicesBusy, setServicesBusy] = useState(false);
   /** When a service is running, left-panel cards can hide config fields; reset to open when it stops. */
   const [leftSvcDetailsOpen, setLeftSvcDetailsOpen] = useState({
@@ -1206,6 +1264,36 @@ export default function App() {
     setCameraHz({});
   }, [revokeTopicBlob]);
 
+  const saveCameraImageToOutput = useCallback(async (topic: string, src: string) => {
+    if (!src) return;
+    setCameraSaveBusy(topic);
+    setCameraSaveToast(null);
+    try {
+      const res = await fetch(src);
+      const buf = await res.arrayBuffer();
+      const bytes = Array.from(new Uint8Array(buf));
+      try {
+        const path = await invoke<string>("save_image_to_output", { bytes, topicHint: topic });
+        setCameraSaveToast(`Saved: ${path}`);
+      } catch {
+        const ext = sniffExtFromImageBytes(buf);
+        const a = document.createElement("a");
+        a.href = src;
+        a.download = `${topicToFilenameStem(topic)}_${Date.now()}.${ext}`;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setCameraSaveToast("Download started (open the Conductor app to write under output/)");
+      }
+    } catch (e) {
+      setCameraSaveToast(`Save failed: ${String(e)}`);
+    } finally {
+      setCameraSaveBusy(null);
+      window.setTimeout(() => setCameraSaveToast(null), 4500);
+    }
+  }, []);
+
   useEffect(() => {
     plottingEnabledRef.current = plottingEnabled;
   }, [plottingEnabled]);
@@ -1233,6 +1321,14 @@ export default function App() {
       /* ignore */
     }
   }, [streamArmHold]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_free_will", freeWill ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [freeWill]);
 
   const sendSelfActiveArm = useCallback(async (enabled: boolean) => {
     const line = JSON.stringify({ op: "self_active_arm", enabled });
@@ -2270,10 +2366,25 @@ export default function App() {
   const runArmUtils = useCallback(
     async (command: "torque_on" | "torque_off" | "reboot_arm") => {
       setArmUtilsReply(null);
+      if (command === "reboot_arm") {
+        const line = JSON.stringify({
+          op: "send_action_goal",
+          id: `arm-reboot-${Date.now()}`,
+          action: "execute_skill",
+          type: "brain_messages/action/ExecuteSkill",
+          goal: {
+            skill_type: "local/arm_utils",
+            inputs: JSON.stringify({ command: "reboot_arm" }),
+          },
+        });
+        const r = await skillsInvoke(line);
+        setArmUtilsReply(r ? formatJsonMaybe(r) : null);
+        if (r) setArmRebooted(true);
+        return;
+      }
       const serviceMap: Record<string, string> = {
         torque_on: "/mars/arm/torque_on",
         torque_off: "/mars/arm/torque_off",
-        reboot_arm: "/mars/arm/reboot",
       };
       const line = JSON.stringify({
         op: "call_service",
@@ -2283,7 +2394,6 @@ export default function App() {
       });
       const r = await skillsInvoke(line);
       setArmUtilsReply(r ? formatJsonMaybe(r) : null);
-      if (command === "reboot_arm") setArmRebooted(true);
       if (command === "torque_on") setArmRebooted(false);
     },
     [skillsInvoke],
@@ -2722,13 +2832,12 @@ export default function App() {
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       const d = draggingRef.current;
-      if (d) {
-        const delta = e.clientX - d.startX;
-        if (d.side === "left") {
-          setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
-        } else {
-          setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
-        }
+      if (!d) return;
+      const delta = e.clientX - d.startX;
+      if (d.side === "left") {
+        setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
+      } else {
+        setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
       }
     };
     const onUp = () => {
@@ -3370,6 +3479,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={`center-logs__tab${logTab === "purpose" ? " center-logs__tab--active" : ""}`}
+              onClick={() => {
+                if (logTab === "purpose" && logPanelOpen) { setLogPanelOpen(false); return; }
+                setLogTab("purpose"); setLogPanelOpen(true);
+              }}
+            >
+              <span className="center-logs__title">Purpose</span>
+              {PURPOSE?.priorities && (
+                <span className="center-logs__meta">{PURPOSE.priorities.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
               className="center-logs__collapse"
               onClick={() => setLogPanelOpen(o => !o)}
               title={logPanelOpen ? "Collapse" : "Expand"}
@@ -3623,6 +3745,38 @@ export default function App() {
                         </div>
                       )}
 
+                      {/* ── Purpose ── */}
+                      {PURPOSE?.mission && PURPOSE.priorities && (
+                        <div className="p-card p-card--wide p-card--purpose">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">🎯</span> Mission &amp; priorities
+                            <span className="p-card__count">{PURPOSE.priorities.length}</span>
+                          </h4>
+                          <p className="p-purpose-mission">
+                            {PURPOSE.mission.statement.trim()}
+                          </p>
+                          <div className="p-purpose-goal">
+                            <span className="p-purpose-goal__label">primary goal</span>
+                            <code className="p-purpose-goal__id">{PURPOSE.mission.primary_goal}</code>
+                          </div>
+                          <div className="p-purpose-priorities">
+                            {PURPOSE.priorities.map((pr, idx) => (
+                              <div key={pr.id} className="p-purpose-priority">
+                                <div className="p-purpose-priority__head">
+                                  <span className="p-purpose-priority__order">{idx + 1}</span>
+                                  <span className="p-purpose-priority__label">{pr.label}</span>
+                                </div>
+                                <p className="p-purpose-priority__desc">
+                                  {pr.description.trim().length > 160
+                                    ? `${pr.description.trim().slice(0, 160)}…`
+                                    : pr.description.trim()}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       {/* ── Energy field reactions ── */}
                       {RULES?.energy_field && (
                         <div className="p-card p-card--energy">
@@ -3782,6 +3936,55 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {logPanelOpen && logTab === "purpose" && (
+            <div className="center-logs__body personality-body">
+              <div className="personality-scroll">
+                {configParseError ? (
+                  <p className="pill pill--error" style={{ margin: "0.75rem" }}>Config parse error: {configParseError}</p>
+                ) : PURPOSE?.mission && PURPOSE.priorities ? (
+                  <>
+                    <div className="sk-header">
+                      <div className="sk-header__info">
+                        <h3 className="sk-header__title">Mission &amp; priorities</h3>
+                        <p className="sk-header__sub">
+                          {PURPOSE.priorities.length} priorities (ordered) &middot;&nbsp;
+                          primary goal <code className="app__code">{PURPOSE.mission.primary_goal}</code>
+                        </p>
+                      </div>
+                      <div className="sk-header__legend">
+                        <span className="sk-legend sk-legend--purpose">ordered</span>
+                      </div>
+                    </div>
+
+                    <div className="sk-mission">
+                      <span className="sk-mission__label">Mission</span>
+                      <p className="sk-mission__text">{PURPOSE.mission.statement.trim()}</p>
+                    </div>
+
+                    <div className="sk-grid">
+                      {PURPOSE.priorities.map((pr, idx) => (
+                        <div key={pr.id} className="sk-card sk-card--priority">
+                          <div className="sk-card__top">
+                            <span className="sk-card__type sk-card__type--priority">#{idx + 1}</span>
+                            <span className="sk-card__badge sk-card__badge--id">{pr.id}</span>
+                          </div>
+                          <div className="sk-card__body">
+                            <span className="sk-card__name">{pr.label}</span>
+                          </div>
+                          <p className="sk-card__guide">{pr.description.trim()}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p style={{ color: "var(--text-dim)", fontSize: "0.75rem", padding: "0.75rem" }}>
+                    No purpose data found in config/purpose.yaml
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </div>
         <div className="center-3d">
           <div className="center-3d__bar">
@@ -3835,24 +4038,40 @@ export default function App() {
               </div>
             )}
 
-            {/* ── E-STOP overlay (top-right) ── */}
+            {/* ── E-STOP + Free Will (top-right) ── */}
             <div className="estop-overlay">
-              <button
-                type="button"
-                className={`estop-btn${estopBusy ? " estop-btn--busy" : ""}${estopResult === "ok" ? " estop-btn--ok" : ""}${estopResult === "err" ? " estop-btn--err" : ""}`}
-                onClick={callEStop}
-                disabled={estopBusy}
-                title="Gateway estop: abort nav, disable IPC arm, zero cmd_vel, and fire /brain/estop (Trigger) when brain_client is running"
-              >
-                <span className="estop-btn__label">E-STOP</span>
-                {estopBusy && <span className="estop-btn__sub">sending…</span>}
-                {estopResult === "ok" && <span className="estop-btn__sub">sent ✓</span>}
-                {estopResult === "err" && (
-                  <span className="estop-btn__sub" title={estopErrHint ?? undefined}>
-                    {estopErrHint && estopErrHint.length > 48 ? `${estopErrHint.slice(0, 45)}…` : estopErrHint || "failed"}
-                  </span>
-                )}
-              </button>
+              <div className="estop-overlay__stack">
+                <button
+                  type="button"
+                  className={`estop-btn${estopBusy ? " estop-btn--busy" : ""}${estopResult === "ok" ? " estop-btn--ok" : ""}${estopResult === "err" ? " estop-btn--err" : ""}`}
+                  onClick={callEStop}
+                  disabled={estopBusy}
+                  title="Gateway estop: abort nav, zero cmd_vel (base stop), and fire /brain/estop (Trigger) when brain_client is running — does not torque off the arm"
+                >
+                  <span className="estop-btn__label">E-STOP</span>
+                  {estopBusy && <span className="estop-btn__sub">sending…</span>}
+                  {estopResult === "ok" && <span className="estop-btn__sub">sent ✓</span>}
+                  {estopResult === "err" && (
+                    <span className="estop-btn__sub" title={estopErrHint ?? undefined}>
+                      {estopErrHint && estopErrHint.length > 48 ? `${estopErrHint.slice(0, 45)}…` : estopErrHint || "failed"}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={`free-will-btn${freeWill ? " free-will-btn--on" : ""}`}
+                  aria-pressed={freeWill}
+                  title={
+                    freeWill
+                      ? "Free Will on — conductor may continue without pausing for prompts when brain-rot signals ambiguity (when wired)."
+                      : "Free Will off — prefer pausing conductor actuation for user input when brain-rot signals confusion or paper (when wired)."
+                  }
+                  onClick={() => setFreeWill((v) => !v)}
+                >
+                  <span className="free-will-btn__label">Free Will</span>
+                  <span className="free-will-btn__sub">{freeWill ? "on" : "off"}</span>
+                </button>
+              </div>
             </div>
 
             {/* ── Speech widget (top-left) ── */}
@@ -3969,9 +4188,39 @@ export default function App() {
                     )}
                   </svg>
                   <div className="energy-field__stats">
-                    <span className="energy-field__stat"><span className="energy-field__stat-k">arm</span><span className="energy-field__stat-v">{(energyField.arm_energy * 100).toFixed(0)}%</span></span>
-                    <span className="energy-field__stat"><span className="energy-field__stat-k">whl</span><span className="energy-field__stat-v">{(energyField.wheel_energy * 100).toFixed(0)}%</span></span>
-                    <span className="energy-field__stat"><span className="energy-field__stat-k">tot</span><span className="energy-field__stat-v">{(energyField.total * 100).toFixed(0)}%</span></span>
+                    <span className="energy-field__stat">
+                      <span className="energy-field__stat-k">arm</span>
+                      <span
+                        className={
+                          "energy-field__stat-v" +
+                          (Number((energyField.arm_energy * 100).toFixed(0)) >= 100 ? " energy-field__stat-v--full" : "")
+                        }
+                      >
+                        {(energyField.arm_energy * 100).toFixed(0)}%
+                      </span>
+                    </span>
+                    <span className="energy-field__stat">
+                      <span className="energy-field__stat-k">whl</span>
+                      <span
+                        className={
+                          "energy-field__stat-v" +
+                          (Number((energyField.wheel_energy * 100).toFixed(0)) >= 100 ? " energy-field__stat-v--full" : "")
+                        }
+                      >
+                        {(energyField.wheel_energy * 100).toFixed(0)}%
+                      </span>
+                    </span>
+                    <span className="energy-field__stat">
+                      <span className="energy-field__stat-k">tot</span>
+                      <span
+                        className={
+                          "energy-field__stat-v" +
+                          (Number((energyField.total * 100).toFixed(0)) >= 100 ? " energy-field__stat-v--full" : "")
+                        }
+                      >
+                        {(energyField.total * 100).toFixed(0)}%
+                      </span>
+                    </span>
                   </div>
                 </div>
               </Widget>
@@ -4042,28 +4291,43 @@ export default function App() {
             {/* ── Cameras widget (bottom-left) ── */}
             <Widget
               title="Cameras"
-              titleExtra={<span className="widget__hint mono">Hz = arrival rate</span>}
+              titleExtra={<span className="widget__hint mono">Hz = arrival rate · Save → output/ · drag feed bottom edge to resize</span>}
               posClass="widget--pos-cameras"
               defaultW={420}
               defaultH={220}
               minW={200}
               minH={80}
+              showResizeHandle={false}
             >
               <div className="camera-grid camera-grid--overlay">
+                {cameraSaveToast && (
+                  <div className="camera-save-toast mono" role="status">
+                    {cameraSaveToast}
+                  </div>
+                )}
                 {Object.keys(cameraFeeds).length === 0 ? (
                   <div className="camera camera--empty"><span className="placeholder">No frames yet</span></div>
                 ) : (
                   Object.entries(cameraFeeds).map(([topic, src]) => (
-                    <div key={topic} className="camera-card">
+                    <div key={topic} className="camera-card camera-card--feed">
                       <div className="camera-card__meta mono">
                         <span className="camera-card__topic" title={topic}>{topic}</span>
                         <span className="camera-card__hz">
                           {cameraHz[topic] != null && cameraHz[topic]! > 0
                             ? ` ~${cameraHz[topic]!.toFixed(1)} Hz` : " … Hz"}
                         </span>
+                        <button
+                          type="button"
+                          className="camera-card__save"
+                          disabled={!src || cameraSaveBusy === topic}
+                          title="Save current frame to repo output/ (Conductor app)"
+                          onClick={() => void saveCameraImageToOutput(topic, src)}
+                        >
+                          {cameraSaveBusy === topic ? "…" : "Save"}
+                        </button>
                       </div>
-                      <div className="camera">
-                        {src ? <img src={src} alt={topic} /> : <span className="placeholder">decode error</span>}
+                      <div className="camera-card__preview">
+                        {src ? <img src={src} alt={topic} draggable={false} /> : <span className="placeholder">decode error</span>}
                       </div>
                     </div>
                   ))
@@ -4555,8 +4819,14 @@ export default function App() {
           className="mono"
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
         >
-          Calls ROS services directly via the skills port (9843) →{" "}
-          rosbridge → <code>/mars/arm/*</code> (<code>std_srvs/Trigger</code>).{" "}
+          Torque on/off: ROS services via the skills port (9843) → rosbridge →{" "}
+          <code>/mars/arm/torque_on</code> / <code>/mars/arm/torque_off</code>{" "}
+          (<code>std_srvs/Trigger</code>).{" "}
+          <strong>Reboot arm</strong> sends{" "}
+          <code>brain_messages/action/ExecuteSkill</code> on <code>/execute_skill</code> with{" "}
+          <code>skill_type: local/arm_utils</code> and{" "}
+          <code>inputs: {`{"command":"reboot_arm"}`}</code> (same as{" "}
+          <code className="mono">ros2 action send_goal /execute_skill …</code>).{" "}
           <code>reboot_arm</code> clears Dynamixel hardware errors.{" "}
           <code>torque_off</code> lets you reposition the arm by hand.
         </p>

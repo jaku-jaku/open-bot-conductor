@@ -1,0 +1,5 @@
+# Official OpenAI Whisper (PyTorch). The `small` checkpoint is ~0.5 GiB on disk;
+# resident RAM with torch is often ~1 GiB+ on Apple Silicon.
+openai-whisper>=20231117
+# CA bundle — fixes SSL on python.org macOS builds that lack system certs.
+certifi

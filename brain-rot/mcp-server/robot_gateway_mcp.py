@@ -20,6 +20,10 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("robot-gateway")
 
+# Keep in sync with robot-gateway/src/config.rs
+ACTION_EXECUTE_SKILL = "execute_skill"
+ACTION_TYPE_EXECUTE_SKILL = "brain_messages/action/ExecuteSkill"
+
 # ---------------------------------------------------------------------------
 # Gateway IPC helpers
 # ---------------------------------------------------------------------------
@@ -58,8 +62,8 @@ def _execute_skill(skill_id: str, inputs: dict[str, Any]) -> str:
     req: dict[str, Any] = {
         "op": "send_action_goal",
         "id": _new_id("skill"),
-        "action": "execute_skill",
-        "type": "brain_messages/action/ExecuteSkill",
+        "action": ACTION_EXECUTE_SKILL,
+        "type": ACTION_TYPE_EXECUTE_SKILL,
         "goal": {
             "skill_type": skill_id,
             "inputs": json.dumps(inputs),
@@ -169,6 +173,16 @@ for _skill_entry in _load_skills_catalog():
 # ---------------------------------------------------------------------------
 # Generic gateway tools (kept for low-level access)
 # ---------------------------------------------------------------------------
+
+@mcp.tool()
+def robot_start_drawing_skill() -> str:
+    """Start the innate-os arm drawing skill (image → waypoints) via gateway IPC (no skill_id in payload)."""
+    r = _skills_line(
+        {"op": "start_drawing_skill", "id": _new_id("draw")},
+        timeout_sec=310.0,
+    )
+    return json.dumps(r, indent=2)
+
 
 @mcp.tool()
 def robot_get_available_skills() -> str:

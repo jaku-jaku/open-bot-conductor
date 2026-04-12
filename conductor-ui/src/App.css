@@ -685,9 +685,10 @@ button.danger {
 
 .camera-card__meta {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 0.5rem;
+  justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.5rem;
   font-size: 0.68rem;
   margin-bottom: 0.35rem;
   color: #9898a8;
@@ -704,6 +705,30 @@ button.danger {
 .camera-card__hz {
   flex-shrink: 0;
   color: #69db7c;
+}
+
+.camera-card__save {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.6rem;
+  font-family: inherit;
+  border-radius: 4px;
+  border: 1px solid rgba(116, 143, 252, 0.35);
+  background: rgba(116, 143, 252, 0.12);
+  color: #b0b8e8;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.camera-card__save:hover:not(:disabled) {
+  background: rgba(116, 143, 252, 0.22);
+  border-color: rgba(116, 143, 252, 0.55);
+}
+
+.camera-card__save:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .camera-card .camera {
@@ -2048,18 +2073,42 @@ html, body, #root {
   height: 100% !important;
 }
 
-/* ── Center logs overlay ── */
+/* ── Center logs (overlay on 3D stage; expanded panel ≥ half viewport height) ── */
 .center-logs {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
   z-index: 30;
-  background: rgba(10, 10, 16, 0.82);
-  backdrop-filter: blur(10px) saturate(1.2);
-  -webkit-backdrop-filter: blur(10px) saturate(1.2);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: rgba(18, 18, 26, 0.94);
   border-bottom: 1px solid rgba(116, 143, 252, 0.18);
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 4px 28px rgba(0, 0, 0, 0.4);
+}
+
+.center-logs--open {
+  height: 80vh;
+  max-height: 80vh;
+  overflow: hidden;
+}
+
+/* Logs tab body: 30% of the panel height */
+.center-logs--open .center-logs__body {
+  height: 30%;
+  max-height: 30%;
+  min-height: 0;
+  flex: none;
+}
+
+/* Timeline, personality, skills, purpose: fill remaining ~70% */
+.center-logs--open .center-logs__body--timeline,
+.center-logs--open .personality-body {
+  height: 70%;
+  max-height: 70%;
+  min-height: 0;
+  flex: none;
 }
 
 /* Tab bar replaces single toggle */
@@ -2067,6 +2116,7 @@ html, body, #root {
   display: flex;
   align-items: stretch;
   height: 2rem;
+  flex-shrink: 0;
 }
 
 .center-logs__tab {
@@ -2132,7 +2182,8 @@ html, body, #root {
 
 /* Timeline tab body */
 .center-logs__body--timeline {
-  max-height: 320px;
+  flex: 1 1 0;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -2157,13 +2208,16 @@ html, body, #root {
 
 .center-logs__body {
   border-top: 1px solid rgba(116, 143, 252, 0.12);
-  max-height: 200px;
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .center-logs__viewport {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 0.4rem 0.75rem 0.5rem;
@@ -2394,11 +2448,18 @@ html, body, #root {
 }
 
 /* Initial anchor positions (overridden once user drags → widget--free) */
-.widget--pos-speech   { top: 0.5rem; left: 0.5rem; }
-.widget--pos-joints   { bottom: 17rem; left: 0.5rem; }
-.widget--pos-cameras  { bottom: 0.5rem; left: 0.5rem; }
-.widget--pos-map      { bottom: 0.5rem; right: 0.5rem; }
-.widget--pos-energy   { top: 50%; right: 0.5rem; transform: translateY(-50%); }
+.widget--pos-speech {
+  top: auto;
+  left: 50%;
+  right: auto;
+  bottom: 6rem;
+  transform: translateX(-50%);
+  z-index: 14;
+}
+.widget--pos-joints   { bottom: 17rem; left: 0.5rem; z-index: 10; }
+.widget--pos-cameras  { bottom: 0.5rem; left: 0.5rem; z-index: 8; }
+.widget--pos-map      { bottom: 0.5rem; right: 0.5rem; z-index: 8; }
+.widget--pos-energy   { top: 50%; right: 0.5rem; transform: translateY(-50%); z-index: 11; }
 
 .widget__map-content {
   display: flex;
@@ -2421,13 +2482,55 @@ html, body, #root {
   align-content: start;
 }
 
+.camera-save-toast {
+  grid-column: 1 / -1;
+  padding: 0.3rem 0.45rem;
+  margin-bottom: 0.1rem;
+  font-size: 0.62rem;
+  line-height: 1.35;
+  color: #a8d8b0;
+  background: rgba(40, 90, 55, 0.28);
+  border: 1px solid rgba(80, 160, 100, 0.25);
+  border-radius: 4px;
+  word-break: break-all;
+}
+
 .camera-grid--overlay .camera-card {
   min-width: 0;
 }
 
-.camera-grid--overlay .camera {
-  min-height: 50px;
-  max-height: 140px;
+/* Per-feed preview: user-resizable (native grip); widget panel uses scroll, not corner resize */
+.camera-grid--overlay .camera-card--feed {
+  align-self: start;
+}
+
+.camera-grid--overlay .camera-card__preview {
+  resize: vertical;
+  overflow: hidden;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 80px;
+  max-height: 560px;
+  height: 140px;
+  background: #0d0d12;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.camera-grid--overlay .camera-card__preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+
+.camera-grid--overlay .camera-card__preview .placeholder {
+  padding: 0.5rem;
+  font-size: 0.72rem;
 }
 
 .viewer-overlay__body--map {
@@ -2645,6 +2748,62 @@ html, body, #root {
   right: 0.7rem;
   z-index: 30;
   pointer-events: auto;
+}
+
+.estop-overlay__stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.45rem;
+}
+
+.free-will-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.1rem;
+  padding: 0.35rem 0.65rem 0.32rem;
+  min-width: 5.2rem;
+  background: rgba(45, 42, 68, 0.88);
+  border: 1px solid rgba(130, 120, 200, 0.45);
+  border-radius: 0.4rem;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+  user-select: none;
+}
+
+.free-will-btn:hover {
+  background: rgba(58, 52, 88, 0.92);
+  border-color: rgba(160, 150, 230, 0.65);
+}
+
+.free-will-btn--on {
+  background: rgba(35, 85, 65, 0.9);
+  border-color: rgba(80, 200, 140, 0.55);
+  box-shadow: 0 0 12px rgba(40, 180, 120, 0.35), 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.free-will-btn__label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #e8e6ff;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+}
+
+.free-will-btn__sub {
+  font-size: 0.52rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(200, 195, 235, 0.85);
+  font-family: ui-monospace, monospace;
+}
+
+.free-will-btn--on .free-will-btn__sub {
+  color: rgba(180, 255, 210, 0.9);
 }
 
 .estop-btn {
@@ -4097,23 +4256,41 @@ html, body, #root {
   color: #b0b0d0;
 }
 
+.energy-field__stat-v--full {
+  color: #ff5050;
+  text-shadow: 0 0 6px rgba(255, 80, 80, 0.65);
+  animation: energy-stat-full-pulse 0.75s ease-in-out infinite alternate;
+}
+
+@keyframes energy-stat-full-pulse {
+  from {
+    color: #ff7070;
+    text-shadow: 0 0 4px rgba(255, 60, 60, 0.45);
+  }
+  to {
+    color: #ff3030;
+    text-shadow: 0 0 10px rgba(255, 40, 40, 0.95);
+  }
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
    PERSONALITY TAB
    ═══════════════════════════════════════════════════════════════════════ */
 
 .personality-body {
-  max-height: none !important;
+  flex: 1 1 0;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .personality-scroll {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 0.75rem 0.85rem 1rem;
-  max-height: 65vh;
   scrollbar-width: thin;
   scrollbar-color: rgba(116, 143, 252, 0.25) transparent;
 }
@@ -4953,4 +5130,139 @@ html, body, #root {
   font-size: 0.58rem;
   color: #4a4a62;
   font-style: italic;
+}
+
+.sk-legend--purpose {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+  border: 1px solid rgba(251, 191, 36, 0.28);
+}
+
+.sk-mission {
+  margin-bottom: 0.75rem;
+  padding: 0.65rem 0.75rem;
+  background: rgba(14, 14, 22, 0.65);
+  border: 1px solid rgba(251, 191, 36, 0.12);
+  border-radius: 8px;
+  border-left: 3px solid rgba(251, 191, 36, 0.45);
+}
+
+.sk-mission__label {
+  display: block;
+  font-size: 0.52rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #a89050;
+  margin-bottom: 0.35rem;
+}
+
+.sk-mission__text {
+  margin: 0;
+  font-size: 0.72rem;
+  line-height: 1.55;
+  color: #b8b8d8;
+}
+
+.sk-card--priority {
+  border-top: 2px solid rgba(251, 191, 36, 0.42);
+}
+
+.sk-card__type--priority {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fcd34d;
+}
+
+.sk-card__badge--id {
+  background: rgba(100, 100, 130, 0.15);
+  color: #9898b8;
+  font-family: ui-monospace, monospace;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* ── Purpose (Personality card) ── */
+.p-card--purpose {
+  border-color: rgba(251, 191, 36, 0.1);
+}
+
+.p-purpose-mission {
+  margin: 0 0 0.55rem;
+  font-size: 0.68rem;
+  line-height: 1.5;
+  color: #9090b0;
+}
+
+.p-purpose-goal {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.6rem;
+  padding: 0.35rem 0.45rem;
+  background: rgba(10, 10, 18, 0.45);
+  border-radius: 6px;
+  border: 1px solid rgba(100, 100, 140, 0.1);
+}
+
+.p-purpose-goal__label {
+  font-size: 0.52rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #6a6a88;
+}
+
+.p-purpose-goal__id {
+  font-size: 0.65rem;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  background: rgba(251, 191, 36, 0.1);
+  color: #e8c86a;
+}
+
+.p-purpose-priorities {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0.45rem;
+}
+
+.p-purpose-priority {
+  background: rgba(10, 10, 18, 0.5);
+  border: 1px solid rgba(100, 100, 140, 0.12);
+  border-radius: 6px;
+  padding: 0.45rem 0.55rem;
+  border-top: 2px solid rgba(251, 191, 36, 0.28);
+}
+
+.p-purpose-priority__head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.25rem;
+}
+
+.p-purpose-priority__order {
+  font-size: 0.55rem;
+  font-weight: 800;
+  min-width: 1.25rem;
+  text-align: center;
+  padding: 0.05rem 0.25rem;
+  border-radius: 4px;
+  background: rgba(251, 191, 36, 0.14);
+  color: #fcd34d;
+}
+
+.p-purpose-priority__label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #c8c8e0;
+}
+
+.p-purpose-priority__desc {
+  margin: 0;
+  font-size: 0.6rem;
+  line-height: 1.4;
+  color: #7878a0;
 }

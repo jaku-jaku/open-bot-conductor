@@ -219,7 +219,10 @@ agents:
       ENERGY FIELD AWARENESS: The gateway broadcasts an energy_field with
       8 sectors (front, front-right, right, back-right, back, back-left,
       left, front-left) each 0–1 intensity, fusing arm torque, wheel
-      effort, and lidar proximity. Levels: clear / caution / warning / critical.
+      effort, and lidar proximity, plus arm_energy, wheel_energy, total, and
+      level (clear/caution/warning/critical). Do NOT react to the field until
+      total > 0.90 OR any sector/arm_energy/wheel_energy is ≥ 0.95 — below
+      that, treat as clear. After that gate, use level:
         - caution → avoid extending the arm toward high-intensity sectors.
         - warning → retract toward rest, use only safe emotions (rest, thinking, shy).
         - critical → stay at rest, acknowledge briefly ("tight here").
@@ -291,6 +294,8 @@ agents:
       - Stuck for 2+ cycles → bigger spin (angular_z=0.8-1.0).
 
       ENERGY FIELD (from gateway, 8 sectors 0–1 intensity):
+      Ignore for nav until total > 0.90 OR any sector/arm_energy/wheel_energy ≥ 0.95.
+      After that gate:
       - caution → slow down slightly, steer away from hot sectors.
       - warning → stop, spin toward lowest-intensity sector, proceed.
       - critical → full stop, spin hard away. Safety system handles the rest.
@@ -420,7 +425,10 @@ agents:
       ENERGY FIELD — fused proximity awareness:
       The gateway broadcasts an energy_field each cycle with 8 directional
       sectors (0=front CW), arm_energy, wheel_energy, total (0–1), and
-      level (clear/caution/warning/critical). Use it to orchestrate:
+      level (clear/caution/warning/critical). Do NOT use level for orchestration
+      until total > 0.90 OR any sector/arm_energy/wheel_energy is ≥ 0.95 — below
+      that, ignore the energy field for speech and arm_seed. After the gate, use
+      level to orchestrate:
         - caution → mention casually if relevant ("getting close to something").
           Set arm_seed to avoid wide gestures toward the hot sector.
         - warning → set nav_mode=avoid, arm_seed="Use rest emotion — obstacle
@@ -430,8 +438,8 @@ agents:
           "Whoa!" or "Easy!" Do NOT dwell on it — one sentence, then move on.
         - On impact_detected → the safety system handles the hard stop.
           Just acknowledge: "Ow!" or "That surprised me" and wait for cooldown.
-      Energy field is more reliable than camera-only wall detection because it
-      fuses lidar range data, so prefer its level over visual guessing.
+      After the gate, the field is more reliable than camera-only wall guessing
+      for proximity; before the gate, rely on cameras and explicit wall rules.
 
       WALL / COLLISION AWARENESS — CHECK BOTH CAMERAS EVERY CYCLE:
       You see the arm camera (wrist view). If it shows a wall, shelf,

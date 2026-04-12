@@ -214,7 +214,7 @@ skills:
     in_training: false
     episode_count: 0
 
-  - id: local/arm_draw_image_as_waypoints
+  - id: innate-os/arm_draw_image_as_waypoints
     name: arm_draw_image_as_waypoints
     type: code
     guidelines: >-

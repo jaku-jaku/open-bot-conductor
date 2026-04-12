@@ -11,6 +11,7 @@ mod control;
 mod emotions;
 mod neck_motion;
 mod joints;
+mod purpose;
 mod resize;
 mod verbal;
 
@@ -228,6 +229,18 @@ struct Args {
     /// across sessions.
     #[arg(long, env = "BRAIN_ROT_MEMORY", default_value = "config/memory.yaml")]
     memory: PathBuf,
+
+    /// Mission and priorities (YAML). When present, prepended to every agent system prompt.
+    #[arg(long, env = "BRAIN_ROT_PURPOSE", default_value = "config/purpose.yaml")]
+    purpose: PathBuf,
+
+    /// Skills catalog (YAML). Used when `purpose.yaml` has `free_will: true`.
+    #[arg(long, env = "BRAIN_ROT_SKILLS", default_value = "config/skills.yaml")]
+    skills: PathBuf,
+
+    /// Skills IPC socket (same port that conductor-ui / MCP server use for send_action_goal).
+    #[arg(long, env = "BRAIN_ROT_SKILLS_IPC", default_value = "/tmp/rg-skills.sock")]
+    skills_ipc: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +288,54 @@ async fn write_ipc_locked(write: &Arc<Mutex<OwnedWriteHalf>>, v: &Value) -> Resu
     line.push('\n');
     write.lock().await.write_all(line.as_bytes()).await?;
     Ok(())
+}
+
+/// Fire-and-forget skill dispatch via the skills IPC socket.
+/// Connects, sends a `send_action_goal` JSON line, reads one reply line, logs result.
+/// Runs in a spawned task so it never blocks the voice agent loop.
+async fn dispatch_skill_via_ipc(skills_ipc: String, skill_type: String, inputs: Value) {
+    let inputs_str = serde_json::to_string(&inputs).unwrap_or_else(|_| "{}".to_string());
+    let req = json!({
+        "op": "send_action_goal",
+        "id": format!("brain-rot-skill-{}", chrono::Utc::now().timestamp_millis()),
+        "action": "execute_skill",
+        "type": "brain_messages/action/ExecuteSkill",
+        "goal": {
+            "skill_type": skill_type,
+            "inputs": inputs_str,
+        },
+    });
+    info!("[SKILL] dispatching {skill_type} inputs={inputs_str}");
+    let line = match serde_json::to_string(&req) {
+        Ok(l) => l,
+        Err(e) => {
+            error!("[SKILL] serialize: {e:#}");
+            return;
+        }
+    };
+    let stream = match UnixStream::connect(&skills_ipc).await {
+        Ok(s) => s,
+        Err(e) => {
+            error!("[SKILL] connect {skills_ipc}: {e:#}");
+            return;
+        }
+    };
+    let (r, mut w) = stream.into_split();
+    if let Err(e) = w.write_all(format!("{line}\n").as_bytes()).await {
+        error!("[SKILL] write: {e:#}");
+        return;
+    }
+    // Read reply (gateway sends exactly one JSON line back).
+    let mut reader = BufReader::new(r);
+    let mut reply = String::new();
+    match tokio::time::timeout(Duration::from_secs(300), reader.read_line(&mut reply)).await {
+        Ok(Ok(_)) => {
+            let preview: String = reply.trim().chars().take(300).collect();
+            info!("[SKILL] reply for {skill_type}: {preview}");
+        }
+        Ok(Err(e)) => error!("[SKILL] read reply: {e:#}"),
+        Err(_) => error!("[SKILL] timeout waiting for {skill_type} reply (300s)"),
+    }
 }
 
 /// Timeline events for conductor-ui (`robot-gateway` rebroadcasts as `channel: "brain_trace"`).
@@ -1262,15 +1323,12 @@ fn agent_system_prompt<'a>(
     format!("{}\n\n{}", prompt.trim(), contract.trim())
 }
 
-fn build_arm_system(character: &CharacterFile, ostate: &OrchestratorState) -> String {
-    build_arm_system_with_emotions(character, ostate, None, None)
-}
-
 fn build_arm_system_with_emotions(
     character: &CharacterFile,
     ostate: &OrchestratorState,
     emotions: Option<&emotions::EmotionsFile>,
     neck_motions: Option<&neck_motion::NeckMotionsFile>,
+    purpose: Option<&purpose::PurposeFile>,
 ) -> String {
     let cfg = character.agents.arm.as_ref();
     let base = agent_system_prompt(
@@ -1296,13 +1354,14 @@ fn build_arm_system_with_emotions(
             out.push_str(&nm.prompt_list());
         }
     }
-    out
+    purpose::prepend_system_block(out, purpose)
 }
 
 fn build_nav_system(
     character: &CharacterFile,
     ostate: &OrchestratorState,
     neck_motions: Option<&neck_motion::NeckMotionsFile>,
+    purpose: Option<&purpose::PurposeFile>,
 ) -> String {
     let cfg = character.agents.nav.as_ref();
     let base = agent_system_prompt(
@@ -1330,20 +1389,28 @@ fn build_nav_system(
             out.push_str(&nm.prompt_list());
         }
     }
-    out
+    purpose::prepend_system_block(out, purpose)
 }
 
 fn build_voice_system(
     character: &CharacterFile,
     emotions: Option<&emotions::EmotionsFile>,
     neck_motions: Option<&neck_motion::NeckMotionsFile>,
+    purpose: Option<&purpose::PurposeFile>,
+    skills: Option<&[purpose::SkillEntry]>,
 ) -> String {
+    let free_will = purpose.map(|p| p.free_will).unwrap_or(false);
     let cfg = character.agents.voice.as_ref();
+    let contract = if free_will {
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null, "skill": {"skill_type": string, "inputs": object}|null}"#
+    } else {
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null}"#
+    };
     let mut out = agent_system_prompt(
         cfg.and_then(|c| c.system_prompt.as_deref()),
         cfg.and_then(|c| c.json_contract.as_deref()),
         "You are Maurice's main mind and voice. Orchestrate arm and navigation modes.",
-        r#"Reply with exactly one JSON object: {"speech": string, "arm_mode": string, "nav_mode": string, "arm_seed": string, "neck_motion": string|null}"#,
+        contract,
     );
     if let Some(em) = emotions {
         out.push_str("\n\n");
@@ -1357,7 +1424,16 @@ fn build_voice_system(
             out.push_str("\nSet \"neck_motion\" to play a neck gesture while you speak, or reference these in arm_seed.");
         }
     }
-    out
+    if free_will {
+        if let Some(sk) = skills {
+            let block = purpose::skills_prompt_block(sk);
+            if !block.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(&block);
+            }
+        }
+    }
+    purpose::prepend_system_block(out, purpose)
 }
 
 fn agent_user_suffix<'a>(config: Option<&'a character::AgentConfig>, fallback: &'a str) -> &'a str {
@@ -1712,7 +1788,7 @@ async fn handle_nav_result(
     }
 }
 
-/// Handle VOICE agent Gemini result — dispatches speech, neck gestures, + updates orchestrator state + memory.
+/// Handle VOICE agent Gemini result — dispatches speech, neck gestures, skills, + updates orchestrator state + memory.
 async fn handle_voice_result(
     msg: GeminiResult,
     busy: &Arc<AtomicBool>,
@@ -1723,6 +1799,7 @@ async fn handle_voice_result(
     neck_motions_file: Option<&neck_motion::NeckMotionsFile>,
     last_neck_deg: &Arc<AtomicI32>,
     memory: &Arc<Mutex<Memory>>,
+    skills_ipc: Option<&str>,
 ) {
     match msg {
         GeminiResult::EarlyTts(speech, meta) => {
@@ -1856,6 +1933,32 @@ async fn handle_voice_result(
                                     } else {
                                         warn!("[VOICE] neck_motion '{nname}' not found in neck-motion.yaml");
                                     }
+                                }
+                            }
+
+                            // Skill dispatch (free will) — LLM requests a ROS skill execution.
+                            if let Some(skill_obj) = v.get("skill").filter(|x| !x.is_null() && x.is_object()) {
+                                if let Some(ipc_path) = skills_ipc {
+                                    let skill_type = skill_obj
+                                        .get("skill_type")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let inputs = skill_obj
+                                        .get("inputs")
+                                        .cloned()
+                                        .unwrap_or(json!({}));
+                                    if !skill_type.is_empty() {
+                                        info!("[VOICE] free-will skill → {skill_type}");
+                                        let ipc = ipc_path.to_string();
+                                        tokio::spawn(async move {
+                                            dispatch_skill_via_ipc(ipc, skill_type, inputs).await;
+                                        });
+                                    } else {
+                                        warn!("[VOICE] skill object missing skill_type");
+                                    }
+                                } else {
+                                    warn!("[VOICE] skill requested but skills_ipc not configured");
                                 }
                             }
                         }
@@ -2144,6 +2247,55 @@ async fn main() -> Result<()> {
         None
     });
 
+    // Mission / priorities (optional — prepended to all agent system prompts).
+    let purpose_arc: Arc<Option<purpose::PurposeFile>> = Arc::new(if args.purpose.exists() {
+        match purpose::load(&args.purpose) {
+            Ok(pf) => {
+                info!("loaded purpose from {}", args.purpose.display());
+                Some(pf)
+            }
+            Err(e) => {
+                warn!(
+                    "failed to parse {}: {e:#} — running without purpose.yaml",
+                    args.purpose.display()
+                );
+                None
+            }
+        }
+    } else {
+        info!("{} not found — running without purpose block", args.purpose.display());
+        None
+    });
+
+    // Skills catalog — loaded when purpose has `free_will: true`.
+    let free_will = purpose_arc.as_ref().as_ref().map(|p| p.free_will).unwrap_or(false);
+    let skills_catalog: Arc<Vec<purpose::SkillEntry>> = Arc::new(if free_will {
+        let skills_path = purpose_arc
+            .as_ref()
+            .as_ref()
+            .and_then(|p| p.skills_file.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| args.skills.clone());
+        match purpose::load_skills(&skills_path) {
+            Ok(sk) => {
+                info!("loaded {} skills for free-will mode from {}", sk.len(), skills_path.display());
+                sk
+            }
+            Err(e) => {
+                warn!("failed to load skills from {}: {e:#} — free will without skill catalog", skills_path.display());
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    });
+    let skills_ipc: Option<String> = if free_will {
+        info!("free-will mode enabled — skills IPC at {}", args.skills_ipc);
+        Some(args.skills_ipc.clone())
+    } else {
+        None
+    };
+
     let last_neck_deg: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
 
     let client = reqwest::Client::builder()
@@ -2339,7 +2491,8 @@ async fn main() -> Result<()> {
             args, key1, key2, key3, model, model_2, model_3, provider, character, client,
             write, latest, audio_buf, transcript_buf, joint_buf, odom_buf,
             paused, orchestrator, tts_tx, emotions_arc, verbals_arc,
-            neck_motions_arc, last_neck_deg, memory, emoji_rx,
+            neck_motions_arc, purpose_arc, skills_catalog, skills_ipc,
+            last_neck_deg, memory, emoji_rx,
         ).await;
     }
 
@@ -2350,7 +2503,7 @@ async fn main() -> Result<()> {
         args, key1, model, provider, character, client,
         write, latest, audio_buf, transcript_buf, joint_buf, odom_buf,
         paused, tts_tx, emotions_arc, verbals_arc,
-        neck_motions_arc, last_neck_deg,
+        neck_motions_arc, purpose_arc, last_neck_deg,
     ).await
 }
 
@@ -2382,10 +2535,16 @@ async fn run_multi_agent(
     emotions_arc: Arc<Option<emotions::EmotionsFile>>,
     verbals_arc: Arc<Option<verbal::VerbalsFile>>,
     neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>>,
+    purpose_arc: Arc<Option<purpose::PurposeFile>>,
+    skills_catalog: Arc<Vec<purpose::SkillEntry>>,
+    skills_ipc: Option<String>,
     last_neck_deg: Arc<AtomicI32>,
     memory: Arc<Mutex<Memory>>,
     mut emoji_rx: mpsc::UnboundedReceiver<EmojiEvent>,
 ) -> Result<()> {
+    let purpose_ref: Option<&purpose::PurposeFile> = purpose_arc.as_ref().as_ref();
+    let skills_ref: &[purpose::SkillEntry] = &skills_catalog;
+    let skills_ipc_ref: Option<&str> = skills_ipc.as_deref();
     let is_openai = provider != LlmProvider::Gemini;
     // Per-agent cadence from character.yaml (with sensible defaults).
     let arm_interval_ms = character.agents.arm.as_ref()
@@ -2469,6 +2628,7 @@ async fn run_multi_agent(
                 handle_voice_result(
                     msg, &voice_busy, &write, &tts_tx, &orchestrator, tts_delay_ms,
                     (*neck_motions_arc).as_ref(), &last_neck_deg, &memory,
+                    skills_ipc_ref,
                 ).await;
             }
 
@@ -2585,6 +2745,7 @@ async fn run_multi_agent(
                     &ostate,
                     (*emotions_arc).as_ref(),
                     (*neck_motions_arc).as_ref(),
+                    purpose_ref,
                 );
                 let has_arm_cam = arm_cams.iter().any(|c| snap.contains_key(*c));
                 let user_suf = if has_arm_cam {
@@ -2666,6 +2827,7 @@ async fn run_multi_agent(
                     &character,
                     &ostate,
                     (*neck_motions_arc).as_ref(),
+                    purpose_ref,
                 );
                 let user_suf = agent_user_suffix(character.agents.nav.as_ref(), "Front camera image above. Reply with JSON only.").to_string();
                 let char_clone = character.clone();
@@ -2768,6 +2930,8 @@ async fn run_multi_agent(
                     &character,
                     (*emotions_arc).as_ref(),
                     (*neck_motions_arc).as_ref(),
+                    purpose_ref,
+                    if skills_ref.is_empty() { None } else { Some(skills_ref) },
                 );
                 let user_suf = agent_user_suffix(character.agents.voice.as_ref(), "Both camera images above. Reply with JSON only.").to_string();
                 let char_clone = character.clone();
@@ -2866,8 +3030,10 @@ async fn run_single_agent(
     emotions_arc: Arc<Option<emotions::EmotionsFile>>,
     verbals_arc: Arc<Option<verbal::VerbalsFile>>,
     neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>>,
+    purpose_arc: Arc<Option<purpose::PurposeFile>>,
     last_neck_deg: Arc<AtomicI32>,
 ) -> Result<()> {
+    let purpose_ref: Option<&purpose::PurposeFile> = purpose_arc.as_ref().as_ref();
     let (gemini_tx, mut gemini_rx) = mpsc::unbounded_channel::<GeminiResult>();
     let gemini_busy = Arc::new(AtomicBool::new(false));
 
@@ -3099,7 +3265,8 @@ async fn run_single_agent(
                 let (system_instruction, user_suffix) = if let Some(ref p) = args.prompt {
                     (String::new(), p.clone())
                 } else {
-                    (char_clone.build_system_instruction(), char_clone.build_user_suffix().to_string())
+                    let sys = char_clone.build_system_instruction();
+                    (purpose::prepend_system_block(sys, purpose_ref), char_clone.build_user_suffix().to_string())
                 };
 
                 let cycle_t0 = Instant::now();

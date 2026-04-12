@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -444,6 +444,64 @@ fn robot_gateway_stop_inner(state: &RobotGatewayChild) -> Result<(), String> {
 #[tauri::command]
 fn workspace_root_path() -> String {
     workspace_root().to_string_lossy().to_string()
+}
+
+fn sanitize_topic_hint(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() {
+        return "frame".to_string();
+    }
+    let out: String = t
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let trimmed = out.trim_end_matches('_').to_string();
+    if trimmed.is_empty() {
+        "frame".into()
+    } else {
+        trimmed
+    }
+}
+
+fn sniff_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        "jpg"
+    } else if bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 {
+        "png"
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "bin"
+    }
+}
+
+/// Write raw image bytes to `<repo>/output/<sanitized_topic>_<ms>.<ext>` (ext from magic bytes).
+#[tauri::command]
+fn save_image_to_output(bytes: Vec<u8>, topic_hint: String) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("empty image data".into());
+    }
+    let out_dir = workspace_root().join("output");
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let stem = sanitize_topic_hint(&topic_hint);
+    let ext = sniff_image_ext(&bytes);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis();
+    let name = format!("{stem}_{ms}.{ext}");
+    let path = out_dir.join(&name);
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Start robot-gateway: runs `target/{release|debug}/robot-gateway` when present, otherwise
@@ -1094,6 +1152,7 @@ pub fn run() {
             teleop_stop,
             teleop_status,
             workspace_root_path,
+            save_image_to_output,
             robot_gateway_start,
             robot_gateway_stop,
             robot_gateway_status,
