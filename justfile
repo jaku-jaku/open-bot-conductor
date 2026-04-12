@@ -12,7 +12,7 @@ mod robot-planner "robot-planner/justfile"
 # IPC camera → Gemini → `/brain/tts` via gateway (`brain-rot::run`, `brain-rot::init-secrets`)
 mod brain-rot "brain-rot/justfile"
 
-# Tauri UI → connects to robot-gateway IPC (127.0.0.1:9842)
+# Tauri UI → connects to robot-gateway IPC (/tmp/rg-telemetry.sock)
 mod conductor-ui "conductor-ui/justfile"
 
 default:

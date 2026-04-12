@@ -7,20 +7,20 @@ robot_ws_url: ws://127.0.0.1:9090
 # Arm: `{"op":"arm_joint_state","position":[...]}` is applied only after
 # `{"op":"self_active_arm","enabled":true}` (Conductor “Self active arm” toggle).
 ipc:
+  # Unix sockets for local IPC (NDJSON lines). No port conflicts, lower latency than TCP loopback.
   # Telemetry + fire-and-forget commands (cmd_vel, arm_joint_state); server pushes ros topics as NDJSON.
-  telemetry: "127.0.0.1:9842"
+  telemetry: "/tmp/rg-telemetry.sock"
   # Optional: UDP bind for mic PCM from Jetson (binary AUD1 + s16le). Empty / omit = off.
   # On the robot set env ROBOT_GATEWAY_AUDIO_UDP=<laptop_ip>:9850 (same port) so micro_input sends here.
   # audio_udp: "0.0.0.0:9850"
   # Request/reply: one JSON line in, one JSON line out (skills cache, call_service, send_action_goal).
   # Discovery (needs rosapi next to rosbridge): {"op":"list_topics","id":"1"} | list_services | list_nodes
-  skills: "127.0.0.1:9843"
-  # Planner IPC: FK/IK req-rep + nav pub/sub (drive_to, cancel_drive, drive_status push).
-  # brain-rot and conductor-ui can connect here to query kinematics and control navigation.
+  skills: "/tmp/rg-skills.sock"
+  # Planner IPC is served by the standalone `robot-planner` process (TCP 127.0.0.1:9845).
+  # Gateway does not bind a planner listener by default.
+  # To re-enable the gateway's built-in planner, set disable_planner: false.
   planner: "127.0.0.1:9845"
-  # When true, gateway does not bind planner TCP — run standalone `robot-planner` on `planner` / ROBOT_PLANNER_IPC
-  # (or CLI `robot-gateway --no-planner`, env ROBOT_GATEWAY_NO_PLANNER=1).
-  # disable_planner: false
+  disable_planner: true
 
 topics:
   joints: /mars/arm/state

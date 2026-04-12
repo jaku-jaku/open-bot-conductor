@@ -28,12 +28,14 @@ pub fn normalize_robot_ws_url(s: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub robot_ws_url: String,
+    /// Unix socket path for telemetry IPC. Env: `ROBOT_GATEWAY_IPC`.
     pub ipc_telemetry: String,
+    /// Unix socket path for skills IPC. Env: `ROBOT_GATEWAY_IPC_SKILLS`.
     pub ipc_skills: String,
-    /// TCP bind for the planner IPC (FK/IK req-rep + nav pub/sub). Env: `ROBOT_PLANNER_IPC`.
-    /// Ignored when [`Self::disable_planner_ipc`] is true (no TCP listener; use standalone `robot-planner`).
+    /// Unix socket path for planner IPC (FK/IK req-rep + nav pub/sub). Env: `ROBOT_PLANNER_IPC`.
+    /// Ignored when [`Self::disable_planner_ipc`] is true (no listener; use standalone `robot-planner`).
     pub ipc_planner: String,
-    /// When true, do not bind the planner port — run `robot-planner` separately on `ROBOT_PLANNER_IPC`.
+    /// When true, do not bind the planner socket — run `robot-planner` separately on `ROBOT_PLANNER_IPC`.
     /// Env: `ROBOT_GATEWAY_NO_PLANNER`; YAML: `ipc.disable_planner: true`.
     pub disable_planner_ipc: bool,
     /// UDP bind for binary mic PCM (`AUD1` + sample rate + s16le, or raw s16le @ 24 kHz). Env: `ROBOT_GATEWAY_AUDIO_UDP`.
@@ -69,6 +71,9 @@ pub struct GatewayConfig {
     /// `std_msgs/String` — mode_manager publishes the active map name (or empty string).
     /// Forwarded as `channel:"nav_current_map"`. Env: `ROBOT_TOPIC_NAV_CURRENT_MAP`.
     pub topic_nav_current_map: String,
+    /// `sensor_msgs/msg/LaserScan` — 2D lidar scan for proximity / energy field.
+    /// Env: `ROBOT_TOPIC_SCAN`. Set to null or omit to disable.
+    pub topic_scan: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,15 +111,16 @@ struct FileTopics {
     nav_mode: Option<String>,
     nav_available_maps: Option<String>,
     nav_current_map: Option<String>,
+    scan: Option<String>,
 }
 
 impl GatewayConfig {
     fn hardcoded_defaults() -> Self {
         Self {
             robot_ws_url: normalize_robot_ws_url(""),
-            ipc_telemetry: "127.0.0.1:9842".to_string(),
-            ipc_skills: "127.0.0.1:9843".to_string(),
-            ipc_planner: "127.0.0.1:9845".to_string(),
+            ipc_telemetry: "/tmp/rg-telemetry.sock".to_string(),
+            ipc_skills: "/tmp/rg-skills.sock".to_string(),
+            ipc_planner: "/tmp/rg-planner.sock".to_string(),
             ipc_audio_udp: None,
             disable_planner_ipc: false,
             topic_joints: "/mars/arm/state".to_string(),
@@ -136,6 +142,7 @@ impl GatewayConfig {
             topic_nav_mode: "/nav/current_mode".to_string(),
             topic_nav_available_maps: "/nav/available_maps".to_string(),
             topic_nav_current_map: "/nav/current_map".to_string(),
+            topic_scan: Some("/scan".to_string()),
         }
     }
 
@@ -263,6 +270,14 @@ impl GatewayConfig {
                         cfg.topic_nav_current_map = s.to_string();
                     }
                 }
+                if let Some(s) = t.scan {
+                    let s = s.trim();
+                    cfg.topic_scan = if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    };
+                }
             }
         }
         cfg.apply_env_overrides();
@@ -388,6 +403,14 @@ impl GatewayConfig {
             if !s.is_empty() {
                 self.topic_nav_current_map = s.to_string();
             }
+        }
+        if let Ok(s) = std::env::var("ROBOT_TOPIC_SCAN") {
+            let s = s.trim();
+            self.topic_scan = if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            };
         }
     }
 

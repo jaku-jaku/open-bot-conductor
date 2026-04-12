@@ -1,4 +1,4 @@
-//! TCP req-rep on `BRAIN_ROT_CONTROL_BIND` (default `127.0.0.1:9844`): one JSON line in, one JSON line out.
+//! Unix-socket req-rep on `BRAIN_ROT_CONTROL_BIND` (default `/tmp/br-control.sock`): one JSON line in, one JSON line out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{UnixListener, UnixStream};
 use tracing::{error, info};
 
 #[derive(Debug, Deserialize)]
@@ -38,7 +38,7 @@ fn handle_cmd(cmd: ControlCmd, paused: &AtomicBool) -> Value {
     }
 }
 
-async fn handle_client(stream: TcpStream, paused: Arc<AtomicBool>) {
+async fn handle_client(stream: UnixStream, paused: Arc<AtomicBool>) {
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let mut line = String::new();
@@ -61,7 +61,8 @@ async fn handle_client(stream: TcpStream, paused: Arc<AtomicBool>) {
 }
 
 pub async fn serve_control(bind: &str, paused: Arc<AtomicBool>) {
-    let listener = match TcpListener::bind(bind).await {
+    let _ = std::fs::remove_file(bind);
+    let listener = match UnixListener::bind(bind) {
         Ok(l) => l,
         Err(e) => {
             error!("bind control {bind}: {e}");

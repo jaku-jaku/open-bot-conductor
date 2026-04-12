@@ -6,7 +6,7 @@
         "/ABSOLUTE/PATH/TO/not-very-intuitive-robot/brain-rot/mcp-server/robot_gateway_mcp.py"
       ],
       "env": {
-        "ROBOT_GATEWAY_IPC_SKILLS": "127.0.0.1:9843"
+        "ROBOT_GATEWAY_IPC_SKILLS": "/tmp/rg-skills.sock"
       }
     }
   }

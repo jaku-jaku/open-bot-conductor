@@ -24,8 +24,8 @@ use clap::Parser;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::OwnedWriteHalf;
-use tokio::net::TcpStream;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::UnixStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{interval, Duration, Instant, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
@@ -70,6 +70,8 @@ struct SecretEnv {
     api_key_2: Option<String>,
     api_key_3: Option<String>,
     model: Option<String>,
+    model_2: Option<String>,
+    model_3: Option<String>,
     llm_provider: Option<String>,
     llm_base_url: Option<String>,
 }
@@ -79,6 +81,8 @@ fn parse_secret_text(text: &str) -> SecretEnv {
     let mut api_key_2 = None;
     let mut api_key_3 = None;
     let mut model = None;
+    let mut model_2 = None;
+    let mut model_3 = None;
     let mut llm_provider = None;
     let mut llm_base_url = None;
     let mut raw_lines: Vec<&str> = Vec::new();
@@ -106,6 +110,8 @@ fn parse_secret_text(text: &str) -> SecretEnv {
                     api_key_3 = normalize_api_key(v);
                 }
                 "MODEL" | "GEMINI_MODEL" => model = normalize_model(v),
+                "GEMINI_MODEL_2" => model_2 = normalize_model(v),
+                "GEMINI_MODEL_3" => model_3 = normalize_model(v),
                 "LLM_PROVIDER" => llm_provider = normalize_model(v),
                 "LLM_BASE_URL" => llm_base_url = normalize_model(v),
                 _ => {}
@@ -119,12 +125,12 @@ fn parse_secret_text(text: &str) -> SecretEnv {
         api_key = normalize_api_key(raw_lines[0]);
     }
 
-    SecretEnv { api_key, api_key_2, api_key_3, model, llm_provider, llm_base_url }
+    SecretEnv { api_key, api_key_2, api_key_3, model, model_2, model_3, llm_provider, llm_base_url }
 }
 
 fn load_secrets_file(path: &Path) -> SecretEnv {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return SecretEnv { api_key: None, api_key_2: None, api_key_3: None, model: None, llm_provider: None, llm_base_url: None };
+        return SecretEnv { api_key: None, api_key_2: None, api_key_3: None, model: None, model_2: None, model_3: None, llm_provider: None, llm_base_url: None };
     };
     parse_secret_text(&text)
 }
@@ -137,7 +143,7 @@ fn load_secrets_file(path: &Path) -> SecretEnv {
 #[command(name = "brain-rot")]
 #[command(about = "Camera IPC → Gemini (3 parallel agents) → brain_tts + cmd_vel + arm (JSON)")]
 struct Args {
-    #[arg(long, env = "BRAIN_ROT_IPC", default_value = "127.0.0.1:9842")]
+    #[arg(long, env = "BRAIN_ROT_IPC", default_value = "/tmp/rg-telemetry.sock")]
     ipc: String,
 
     /// Character prompts + cameras + kinematics (YAML).
@@ -191,7 +197,7 @@ struct Args {
     jpeg_quality: u8,
 
     /// TCP bind for req-rep control: ping, get_status, set_paused.
-    #[arg(long, env = "BRAIN_ROT_CONTROL_BIND", default_value = "127.0.0.1:9844")]
+    #[arg(long, env = "BRAIN_ROT_CONTROL_BIND", default_value = "/tmp/br-control.sock")]
     control_bind: String,
 
     /// Substring filter for joint state telemetry.
@@ -216,6 +222,12 @@ struct Args {
     /// sequences when output includes `"neck_motion": "<tag>"`.
     #[arg(long, env = "BRAIN_ROT_NECK_MOTIONS", default_value = "config/neck-motion.yaml")]
     neck_motions: PathBuf,
+
+    /// Persistent memory file (YAML). Built at runtime by the VOICE agent —
+    /// observations, theories, people, and open questions accumulate here
+    /// across sessions.
+    #[arg(long, env = "BRAIN_ROT_MEMORY", default_value = "config/memory.yaml")]
+    memory: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +315,225 @@ fn trace_meta(trace: &Option<(Arc<Mutex<OwnedWriteHalf>>, &'static str, Instant,
         t0: *t0,
         model: m.clone(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Persistent memory — built at runtime, survives across sessions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct Memory {
+    entries: Vec<MemoryEntry>,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct MemoryEntry {
+    timestamp: String,
+    category: String, // "observation", "person", "theory", "question", "resolved"
+    text: String,
+}
+
+impl Memory {
+    fn load(path: &Path) -> Self {
+        let mut mem = Memory { entries: Vec::new(), path: path.to_path_buf() };
+        let Ok(text) = std::fs::read_to_string(path) else { return mem; };
+        let Ok(docs) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { return mem; };
+        if let Some(arr) = docs.get("entries").and_then(|v| v.as_sequence()) {
+            for item in arr {
+                let ts = item.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let cat = item.get("category").and_then(|v| v.as_str()).unwrap_or("observation").to_string();
+                let txt = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if !txt.is_empty() {
+                    mem.entries.push(MemoryEntry { timestamp: ts, category: cat, text: txt });
+                }
+            }
+        }
+        mem
+    }
+
+    fn append(&mut self, category: &str, text: &str) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.entries.push(MemoryEntry {
+            timestamp: ts,
+            category: category.to_string(),
+            text: text.to_string(),
+        });
+        self.compact();
+        if let Err(e) = self.save() {
+            warn!("[MEMORY] failed to save: {e:#}");
+        }
+    }
+
+    fn compact(&mut self) {
+        const MAX_ENTRIES: usize = 50;
+        if self.entries.len() > MAX_ENTRIES {
+            let excess = self.entries.len() - MAX_ENTRIES;
+            self.entries.drain(..excess);
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let mut yaml_entries: Vec<serde_yaml::Value> = Vec::new();
+        for e in &self.entries {
+            let mut map = serde_yaml::Mapping::new();
+            map.insert(
+                serde_yaml::Value::String("timestamp".into()),
+                serde_yaml::Value::String(e.timestamp.clone()),
+            );
+            map.insert(
+                serde_yaml::Value::String("category".into()),
+                serde_yaml::Value::String(e.category.clone()),
+            );
+            map.insert(
+                serde_yaml::Value::String("text".into()),
+                serde_yaml::Value::String(e.text.clone()),
+            );
+            yaml_entries.push(serde_yaml::Value::Mapping(map));
+        }
+        let mut root = serde_yaml::Mapping::new();
+        root.insert(
+            serde_yaml::Value::String("entries".into()),
+            serde_yaml::Value::Sequence(yaml_entries),
+        );
+        let text = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
+            .context("serialize memory")?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(&self.path, text).with_context(|| format!("write {}", self.path.display()))?;
+        info!("[MEMORY] saved {} entries to {}", self.entries.len(), self.path.display());
+        Ok(())
+    }
+
+    fn prompt_block(&self) -> String {
+        if self.entries.is_empty() {
+            return "Your long-term memory is empty — you're experiencing everything for the first time. Be curious!".to_string();
+        }
+        let mut out = String::from("YOUR LONG-TERM MEMORY (built from past sessions and this one):\n");
+        for e in &self.entries {
+            out.push_str(&format!("  [{}] {}: {}\n", e.timestamp, e.category, e.text));
+        }
+        out.push_str("Use this memory actively — reference it, update your theories, notice changes.");
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emoji → motion mapping — instant physical reactions to chat emojis
+// ---------------------------------------------------------------------------
+
+struct EmojiMotion {
+    emotion: Option<&'static str>,
+    neck_motion: Option<&'static str>,
+    tts: Option<&'static str>,
+}
+
+fn emoji_to_motion(emoji: &str) -> Option<EmojiMotion> {
+    Some(match emoji {
+        "👋" | "🤚" | "✋" | "🖐️" | "🖐" =>
+            EmojiMotion { emotion: Some("wave"), neck_motion: Some("cute_lookup"), tts: Some("Hey there!") },
+        "😊" | "😄" | "😁" | "🙂" | "😀" | "😃" | "☺️" | "☺" =>
+            EmojiMotion { emotion: Some("happy"), neck_motion: Some("nod_twice"), tts: Some("That makes me happy.") },
+        "😢" | "😭" | "😞" | "😔" | "🥺" | "😿" =>
+            EmojiMotion { emotion: Some("sad"), neck_motion: Some("upset"), tts: Some("Oh no.") },
+        "🤔" | "🧐" | "💭" | "❓" | "❔" =>
+            EmojiMotion { emotion: Some("thinking"), neck_motion: Some("nod"), tts: Some("Hmm, let me think about that.") },
+        "😠" | "😡" | "🤬" | "💢" | "😤" =>
+            EmojiMotion { emotion: Some("angry"), neck_motion: Some("lookdown-shake"), tts: Some("That's frustrating.") },
+        "🎉" | "🥳" | "🎊" | "🏆" | "🏅" | "🎖️" | "🎖" =>
+            EmojiMotion { emotion: Some("celebrate"), neck_motion: Some("nod_nod_nod"), tts: Some("We did it!") },
+        "👊" | "✊" | "💪" | "🤜" | "🤛" =>
+            EmojiMotion { emotion: Some("fist_pump"), neck_motion: Some("nod_three"), tts: Some("Yes!") },
+        "😳" | "🫣" | "🙈" | "😶" | "🤭" =>
+            EmojiMotion { emotion: Some("shy"), neck_motion: Some("cute_lookup"), tts: Some("Oh, well...") },
+        "🤩" | "🔥" | "⚡" | "💥" | "✨" | "🚀" =>
+            EmojiMotion { emotion: Some("excited_spin"), neck_motion: None, tts: Some("Whoa!") },
+        "👀" | "🔍" | "🔎" | "👁️" | "👁" =>
+            EmojiMotion { emotion: Some("look_around"), neck_motion: Some("slow_sweep"), tts: Some("Let me look around.") },
+        "👍" | "👌" | "✅" | "☑️" | "☑" | "🆗" =>
+            EmojiMotion { emotion: None, neck_motion: Some("nod_nod_nod"), tts: Some("Got it!") },
+        "👎" | "❌" | "🚫" | "⛔" =>
+            EmojiMotion { emotion: None, neck_motion: Some("lookdown-shake"), tts: Some("No? Alright.") },
+        "😴" | "💤" | "🥱" | "😪" =>
+            EmojiMotion { emotion: Some("rest"), neck_motion: Some("slow_sweep"), tts: Some("Taking it easy.") },
+        "❤️" | "❤" | "💕" | "💖" | "💗" | "💓" | "🥰" | "😍" =>
+            EmojiMotion { emotion: Some("happy"), neck_motion: Some("nod_nod_nod"), tts: Some("Aw, thanks!") },
+        "🤷" | "🤷‍♂️" | "🤷‍♀️" =>
+            EmojiMotion { emotion: Some("thinking"), neck_motion: Some("slow_sweep"), tts: Some("Not sure either.") },
+        "😱" | "😨" | "😰" | "🫨" =>
+            EmojiMotion { emotion: Some("shy"), neck_motion: Some("upset-lookup"), tts: Some("Whoa, that's a lot.") },
+        "🙏" | "🤝" | "🫡" =>
+            EmojiMotion { emotion: None, neck_motion: Some("nod_twice"), tts: Some("Of course.") },
+        "🤖" | "🦾" | "🦿" =>
+            EmojiMotion { emotion: Some("wave"), neck_motion: Some("cute_lookup"), tts: Some("That's me!") },
+        "🎵" | "🎶" | "🎤" | "🎸" | "🎹" =>
+            EmojiMotion { emotion: Some("excited_spin"), neck_motion: None, tts: Some("Music time!") },
+        "📸" | "📷" | "🤳" | "📹" =>
+            EmojiMotion { emotion: Some("look_around"), neck_motion: Some("cute_lookup"), tts: Some("Picture time! Let me pose.") },
+        _ => return None,
+    })
+}
+
+/// Extract all emoji characters from a string.
+fn extract_emojis(text: &str) -> Vec<String> {
+    let mut emojis = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if is_emoji_start(c) {
+            let mut emoji = String::new();
+            emoji.push(c);
+            i += 1;
+            while i < chars.len() && is_emoji_continuation(chars[i]) {
+                emoji.push(chars[i]);
+                i += 1;
+            }
+            emojis.push(emoji);
+        } else {
+            i += 1;
+        }
+    }
+    emojis
+}
+
+fn is_emoji_start(c: char) -> bool {
+    let n = c as u32;
+    matches!(n,
+        0x200D |            // ZWJ
+        0x231A..=0x231B |   // watch, hourglass
+        0x23E9..=0x23FA |   // media controls
+        0x25AA..=0x25FE |   // geometric shapes
+        0x2600..=0x27BF |   // misc symbols + dingbats
+        0x2934..=0x2935 |   // arrows
+        0x2B05..=0x2B07 |   // arrows
+        0x2B50..=0x2B55 |   // stars, circles
+        0x3030 | 0x303D | 0x3297 | 0x3299 |
+        0xFE00..=0xFE0F |   // variation selectors
+        0x1F300..=0x1F9FF | // emoticons, symbols, pictographs
+        0x1FA00..=0x1FAFF   // supplemental symbols
+    )
+}
+
+fn is_emoji_continuation(c: char) -> bool {
+    let n = c as u32;
+    is_emoji_start(c) || matches!(n,
+        0xFE0F | // variation selector 16
+        0x200D | // ZWJ
+        0x20E3 | // combining enclosing keycap
+        0x1F3FB..=0x1F3FF | // skin tones
+        0xE0020..=0xE007F   // tag characters (flags)
+    )
+}
+
+/// Event sent from IPC reader when an emoji is detected in a transcript.
+#[derive(Debug)]
+struct EmojiEvent {
+    emoji: String,
+    emotion: Option<String>,
+    neck_motion: Option<String>,
+    tts: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,14 +1567,18 @@ async fn handle_arm_result(
                                 }
                             }
                             // Compliant / backdrive mode.
-                            if let Some(compliant) = v.get("compliant").and_then(|x| x.as_bool()) {
-                                let enabled = !compliant;
-                                let cmd = json!({"op": "self_active_arm", "enabled": enabled});
-                                if let Err(e) = write_ipc_locked(write, &cmd).await {
-                                    error!("[ARM] IPC self_active_arm: {e:#}");
-                                } else {
-                                    info!("[ARM] IPC → self_active_arm enabled={enabled} (compliant={compliant})");
-                                }
+                            // Default to active (enabled=true) when the LLM omits the
+                            // compliant field so the arm doesn't get permanently stuck
+                            // in disabled state after a single compliant=true.
+                            let compliant = v.get("compliant")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let enabled = !compliant;
+                            let cmd = json!({"op": "self_active_arm", "enabled": enabled});
+                            if let Err(e) = write_ipc_locked(write, &cmd).await {
+                                error!("[ARM] IPC self_active_arm: {e:#}");
+                            } else if compliant {
+                                info!("[ARM] IPC → self_active_arm enabled={enabled} (compliant={compliant})");
                             }
                             // Wall proximity — ARM signals that its camera sees a wall/obstacle
                             // close to the arm. NAV reads this to back away.
@@ -1477,7 +1712,7 @@ async fn handle_nav_result(
     }
 }
 
-/// Handle VOICE agent Gemini result — dispatches speech, neck gestures, + updates orchestrator state.
+/// Handle VOICE agent Gemini result — dispatches speech, neck gestures, + updates orchestrator state + memory.
 async fn handle_voice_result(
     msg: GeminiResult,
     busy: &Arc<AtomicBool>,
@@ -1487,6 +1722,7 @@ async fn handle_voice_result(
     tts_delay_ms: u64,
     neck_motions_file: Option<&neck_motion::NeckMotionsFile>,
     last_neck_deg: &Arc<AtomicI32>,
+    memory: &Arc<Mutex<Memory>>,
 ) {
     match msg {
         GeminiResult::EarlyTts(speech, meta) => {
@@ -1568,7 +1804,7 @@ async fn handle_voice_result(
                                 state.arm_seed = arm_seed.clone();
                                 if !speech_text.is_empty() {
                                     state.recent_speeches.push_back(speech_text);
-                                    if state.recent_speeches.len() > 5 {
+                                    if state.recent_speeches.len() > 12 {
                                         state.recent_speeches.pop_front();
                                     }
                                 }
@@ -1577,6 +1813,31 @@ async fn handle_voice_result(
                             if !arm_seed.is_empty() {
                                 info!("[VOICE] arm_seed: {arm_seed}");
                             }
+                            // Inner thought — log Maurice's thinking (not spoken aloud).
+                            if let Some(thought) = v.get("inner_thought").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                info!("[VOICE] inner_thought: {thought}");
+                            }
+
+                            // Memory update — persist new observations/theories/questions.
+                            if let Some(updates) = v.get("memory_update").and_then(|x| x.as_array()) {
+                                let mut mem = memory.lock().await;
+                                for entry in updates {
+                                    if let Some(obj) = entry.as_object() {
+                                        let cat = obj.get("category").and_then(|x| x.as_str()).unwrap_or("observation");
+                                        let txt = obj.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                                        if !txt.is_empty() {
+                                            info!("[MEMORY] +{cat}: {txt}");
+                                            mem.append(cat, txt);
+                                        }
+                                    } else if let Some(s) = entry.as_str() {
+                                        if !s.is_empty() {
+                                            info!("[MEMORY] +observation: {s}");
+                                            mem.append("observation", s);
+                                        }
+                                    }
+                                }
+                            }
+
                             // Neck motion — VOICE can trigger a neck gesture while speaking.
                             if let Some(nname) = v
                                 .get("neck_motion")
@@ -1791,7 +2052,21 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| default_model.to_string()),
         )
     };
-    info!(model = %model, provider = provider.label(), "LLM model");
+    let model_2 = if is_openai {
+        secrets.model_2.and_then(|s| normalize_model(&s)).unwrap_or_else(|| model.clone())
+    } else {
+        resolve_model_for_api(
+            secrets.model_2.and_then(|s| normalize_model(&s)).unwrap_or_else(|| model.clone()),
+        )
+    };
+    let model_3 = if is_openai {
+        secrets.model_3.and_then(|s| normalize_model(&s)).unwrap_or_else(|| model.clone())
+    } else {
+        resolve_model_for_api(
+            secrets.model_3.and_then(|s| normalize_model(&s)).unwrap_or_else(|| model.clone()),
+        )
+    };
+    info!(arm_model=%model, nav_model=%model_2, voice_model=%model_3, provider=provider.label(), "LLM models");
 
     let character: Arc<CharacterFile> = if args.character.exists() {
         let c = character::load(&args.character)?;
@@ -1886,7 +2161,7 @@ async fn main() -> Result<()> {
     }
 
     // Connect to robot-gateway telemetry IPC.
-    let stream = TcpStream::connect(&args.ipc)
+    let stream = UnixStream::connect(&args.ipc)
         .await
         .with_context(|| format!("connect telemetry IPC {}", args.ipc))?;
     info!("connected to robot-gateway telemetry IPC {}", args.ipc);
@@ -1894,10 +2169,14 @@ async fn main() -> Result<()> {
     let (read_half, write_half) = stream.into_split();
     let write: Arc<Mutex<OwnedWriteHalf>> = Arc::new(Mutex::new(write_half));
 
+    // Identify this client so the gateway gives brain-rot arm-command priority.
+    write_ipc_locked(&write, &json!({"op":"identify","source":"brain-rot"})).await
+        .context("send identify on connect")?;
+
     // Enable arm commands immediately on connect.
     write_ipc_locked(&write, &json!({"op":"self_active_arm","enabled":true})).await
         .context("send self_active_arm on connect")?;
-    info!("IPC → gateway: self_active_arm enabled=true");
+    info!("IPC → gateway: identified as brain-rot, self_active_arm enabled=true");
 
     // Shared camera frame store (latest frame per camera ID, never drained — agents clone).
     let latest: Arc<Mutex<HashMap<String, CameraFrame>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1909,6 +2188,8 @@ async fn main() -> Result<()> {
     let joint_buf: Arc<Mutex<Option<JointSnapshot>>> = Arc::new(Mutex::new(None));
     // Latest base odometry (nav_msgs/Odometry via channel:"odom"). Replaced on each update.
     let odom_buf: Arc<Mutex<Option<OdomSnapshot>>> = Arc::new(Mutex::new(None));
+    // Emoji event channel — IPC reader fires these for instant physical reactions.
+    let (emoji_tx, emoji_rx) = mpsc::unbounded_channel::<EmojiEvent>();
     {
         let latest = latest.clone();
         let audio_buf = audio_buf.clone();
@@ -1918,6 +2199,7 @@ async fn main() -> Result<()> {
         let character = character.clone();
         let topic_filter = args.topic_filter.clone();
         let joint_topic_filter = args.joint_topic_filter.clone();
+        let emoji_tx = emoji_tx.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
             let mut line = String::new();
@@ -1952,6 +2234,18 @@ async fn main() -> Result<()> {
                                 let text = text.trim().to_string();
                                 if !text.is_empty() {
                                     info!("[transcript] {text}");
+                                    // Detect emojis and fire instant physical reactions.
+                                    for emoji in extract_emojis(&text) {
+                                        if let Some(motion) = emoji_to_motion(&emoji) {
+                                            info!("[emoji] detected '{}' → emotion={:?} neck={:?}", emoji, motion.emotion, motion.neck_motion);
+                                            let _ = emoji_tx.send(EmojiEvent {
+                                                emoji: emoji.clone(),
+                                                emotion: motion.emotion.map(|s| s.to_string()),
+                                                neck_motion: motion.neck_motion.map(|s| s.to_string()),
+                                                tts: motion.tts.map(|s| s.to_string()),
+                                            });
+                                        }
+                                    }
                                     transcript_buf.lock().await.push_back(text);
                                 }
                             }
@@ -2021,20 +2315,31 @@ async fn main() -> Result<()> {
     let orchestrator: Arc<Mutex<OrchestratorState>> = Arc::new(Mutex::new(OrchestratorState {
         arm_mode: "emotion".to_string(),
         nav_mode: "explore".to_string(),
-        arm_seed: "Set emotion=look_around, neck_motion=slow_sweep — starting up!".to_string(),
+        arm_seed: "Set emotion=happy, neck_motion=cute_lookup — just woke up, ready to explore!".to_string(),
         recent_speeches: VecDeque::new(),
         wall_nearby: false,
     }));
+
+    // Persistent memory — accumulates observations, theories, people, questions.
+    let memory: Arc<Mutex<Memory>> = Arc::new(Mutex::new(Memory::load(&args.memory)));
+    {
+        let count = memory.lock().await.entries.len();
+        if count > 0 {
+            info!("loaded {} memory entries from {}", count, args.memory.display());
+        } else {
+            info!("no prior memory found at {} — starting fresh", args.memory.display());
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Multi-agent mode
     // -----------------------------------------------------------------------
     if multi_agent {
         return run_multi_agent(
-            args, key1, key2, key3, model, provider, character, client,
+            args, key1, key2, key3, model, model_2, model_3, provider, character, client,
             write, latest, audio_buf, transcript_buf, joint_buf, odom_buf,
             paused, orchestrator, tts_tx, emotions_arc, verbals_arc,
-            neck_motions_arc, last_neck_deg,
+            neck_motions_arc, last_neck_deg, memory, emoji_rx,
         ).await;
     }
 
@@ -2060,6 +2365,8 @@ async fn run_multi_agent(
     key2: Option<String>,
     key3: Option<String>,
     model: String,
+    model_2: String,
+    model_3: String,
     provider: LlmProvider,
     character: Arc<CharacterFile>,
     client: reqwest::Client,
@@ -2076,6 +2383,8 @@ async fn run_multi_agent(
     verbals_arc: Arc<Option<verbal::VerbalsFile>>,
     neck_motions_arc: Arc<Option<neck_motion::NeckMotionsFile>>,
     last_neck_deg: Arc<AtomicI32>,
+    memory: Arc<Mutex<Memory>>,
+    mut emoji_rx: mpsc::UnboundedReceiver<EmojiEvent>,
 ) -> Result<()> {
     let is_openai = provider != LlmProvider::Gemini;
     // Per-agent cadence from character.yaml (with sensible defaults).
@@ -2159,8 +2468,40 @@ async fn run_multi_agent(
             Some(msg) = voice_rx.recv(), if voice_enabled => {
                 handle_voice_result(
                     msg, &voice_busy, &write, &tts_tx, &orchestrator, tts_delay_ms,
-                    (*neck_motions_arc).as_ref(), &last_neck_deg,
+                    (*neck_motions_arc).as_ref(), &last_neck_deg, &memory,
                 ).await;
+            }
+
+            // --- EMOJI instant reactions (from chat transcripts) ---
+            Some(evt) = emoji_rx.recv() => {
+                info!("[EMOJI] reacting to '{}': emotion={:?} neck={:?}", evt.emoji, evt.emotion, evt.neck_motion);
+                if let Some(ename) = &evt.emotion {
+                    if let Some(ef) = (*emotions_arc).as_ref() {
+                        if let Some(emotion) = ef.find(ename) {
+                            let write_clone = write.clone();
+                            let emotion_clone = emotion.clone();
+                            let verbals_clone = (*verbals_arc).clone();
+                            tokio::spawn(async move {
+                                emotions::play(&emotion_clone, &write_clone, verbals_clone.as_ref()).await;
+                            });
+                        }
+                    }
+                }
+                if let Some(nname) = &evt.neck_motion {
+                    if let Some(nf) = (*neck_motions_arc).as_ref() {
+                        if let Some(motion) = nf.find(nname) {
+                            let write_clone = write.clone();
+                            let motion_clone = motion.clone();
+                            let last = last_neck_deg.clone();
+                            tokio::spawn(async move {
+                                neck_motion::play(&motion_clone, &write_clone, &last).await;
+                            });
+                        }
+                    }
+                }
+                if let Some(line) = &evt.tts {
+                    enqueue_speech(line, &tts_tx, tts_delay_ms);
+                }
             }
 
             // --- SAFETY: joint effort impact detection (200 ms) ---
@@ -2315,7 +2656,7 @@ async fn run_multi_agent(
                     "nav",
                     "cycle_start",
                     cycle_t0,
-                    Some(model.as_str()),
+                    Some(model_2.as_str()),
                     Some(json!({ "cams": nav_cams })),
                 )
                 .await;
@@ -2337,7 +2678,7 @@ async fn run_multi_agent(
                 let tx = nav_tx.clone();
                 let client = client.clone();
                 let key = key2.clone().unwrap_or_else(|| key1.clone());
-                let m = model.clone();
+                let m = model_2.clone();
                 let write_s = write.clone();
                 let prov = provider.clone();
 
@@ -2390,7 +2731,7 @@ async fn run_multi_agent(
                     "voice",
                     "cycle_start",
                     cycle_t0,
-                    Some(model.as_str()),
+                    Some(model_3.as_str()),
                     Some(json!({ "cams": voice_cams })),
                 )
                 .await;
@@ -2420,6 +2761,9 @@ async fn run_multi_agent(
                 // Snapshot current orchestrator state for VOICE self-awareness.
                 let prev_state = orchestrator.lock().await.clone();
 
+                // Snapshot persistent memory for VOICE context.
+                let memory_block = memory.lock().await.prompt_block();
+
                 let system = build_voice_system(
                     &character,
                     (*emotions_arc).as_ref(),
@@ -2433,7 +2777,7 @@ async fn run_multi_agent(
                 let tx = voice_tx.clone();
                 let client = client.clone();
                 let key = key3.clone().unwrap_or_else(|| key1.clone());
-                let m = model.clone();
+                let m = model_3.clone();
                 let write_s = write.clone();
                 let prov = provider.clone();
 
@@ -2482,10 +2826,11 @@ async fn run_multi_agent(
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 img_parts.push(json!({"text": format!(
-                                    "Your recent speech (DO NOT repeat these — say something NEW, build on them, or react differently):\n{}",
+                                    "Your short-term memory — things you said recently (DON'T repeat them — connect, revise, or build on them):\n{}",
                                     history
                                 )}));
                             }
+                            img_parts.push(json!({"text": memory_block}));
                             let trace = Some((write_s.clone(), "voice", cycle_t0, m.clone()));
                             llm_stream(prov, client, key, m, system, img_parts, user_suf, tx, trace).await;
                         }

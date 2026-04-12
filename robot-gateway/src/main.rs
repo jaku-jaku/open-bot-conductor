@@ -18,7 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::connect_async;
@@ -119,6 +119,11 @@ enum IpcCommand {
     BrainTts {
         text: String,
     },
+    /// Publish `std_msgs/String` to `/brain/chat_in` — allows conductor-ui (Mac mic
+    /// transcription) or other IPC clients to inject user speech text into the brain.
+    ChatIn {
+        text: String,
+    },
     /// When false, `arm_joint_state` from IPC is ignored (safety for autonomous / brain-rot).
     SelfActiveArm {
         enabled: bool,
@@ -209,8 +214,32 @@ enum SkillsRequest {
     EStop { id: String },
 }
 
+/// Which IPC client sent a command — used for arm-command priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcSource {
+    BrainRot,
+    Conductor,
+    /// Gateway-internal (drive controller, e-stop, etc.) — never filtered.
+    Internal,
+    Unknown,
+}
+
+impl std::fmt::Display for IpcSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IpcSource::BrainRot => f.write_str("brain-rot"),
+            IpcSource::Conductor => f.write_str("conductor"),
+            IpcSource::Internal => f.write_str("internal"),
+            IpcSource::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// brain-rot arm commands preempt conductor/unknown sources for this duration.
+const BRAIN_ROT_ARM_PRIORITY_SECS: f64 = 5.0;
+
 enum GatewayToRobot {
-    IpcLine(String),
+    IpcLine { line: String, source: IpcSource },
     BridgeJson(String),
 }
 
@@ -302,6 +331,13 @@ fn channel_for_topic(cfg: &GatewayConfig, topic: &str) -> &'static str {
         .unwrap_or(false)
     {
         "odom"
+    } else if cfg
+        .topic_scan
+        .as_ref()
+        .map(|t| t == topic)
+        .unwrap_or(false)
+    {
+        "scan"
     } else {
         "ros"
     }
@@ -368,6 +404,13 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
             rosbridge::MSG_ODOMETRY
         ));
     }
+    if let Some(ref scan_topic) = cfg.topic_scan {
+        send!(rosbridge::subscribe(
+            next_id(),
+            scan_topic,
+            rosbridge::MSG_LASER_SCAN
+        ));
+    }
     send!(rosbridge::subscribe(
         next_id(),
         &cfg.topic_available_skills,
@@ -410,6 +453,11 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
         rosbridge::MSG_STRING
     ));
     send!(rosbridge::advertise(
+        "adv_chat_in",
+        &cfg.topic_chat_in,
+        rosbridge::MSG_STRING
+    ));
+    send!(rosbridge::advertise(
         "adv_neck",
         &cfg.topic_neck_commands,
         rosbridge::MSG_INT32
@@ -435,6 +483,162 @@ struct ImpactEvent {
     efforts: Vec<f64>,
 }
 
+const ENERGY_FIELD_SECTORS: usize = 8;
+const LIDAR_PROXIMITY_WARN: f64 = 0.8;
+const LIDAR_PROXIMITY_CRIT: f64 = 0.3;
+
+/// Composite proximity / collision energy field fusing arm torque, wheel
+/// effort (from odometry), and lidar range data into per-sector intensities.
+#[derive(Clone, serde::Serialize)]
+struct EnergyField {
+    /// Per-sector intensity [0..1], 8 sectors starting at front (0) going CW.
+    sectors: [f64; ENERGY_FIELD_SECTORS],
+    /// Normalised arm energy [0..1].
+    arm_energy: f64,
+    /// Normalised wheel / base energy [0..1] derived from odom velocities.
+    wheel_energy: f64,
+    /// Minimum lidar range per sector (metres, f64::INFINITY if no data).
+    lidar_min: [f64; ENERGY_FIELD_SECTORS],
+    /// Overall combined intensity [0..1].
+    total: f64,
+    /// "clear" | "caution" | "warning" | "critical"
+    level: &'static str,
+    /// True when any sector exceeds the critical threshold.
+    impact_detected: bool,
+}
+
+/// Cached latest scan ranges partitioned into 8 equal-angle sectors.
+#[derive(Default, Clone)]
+struct ScanCache {
+    sector_min: [f64; ENERGY_FIELD_SECTORS],
+}
+
+/// Cached latest base velocity from odometry.
+#[derive(Default, Clone)]
+struct OdomVelCache {
+    linear_x: f64,
+    angular_z: f64,
+}
+
+fn compute_energy_field(
+    arm_efforts: &[f64],
+    odom_vel: &OdomVelCache,
+    scan: &ScanCache,
+) -> EnergyField {
+    let arm_max = arm_efforts.iter().map(|e| e.abs()).fold(0.0f64, f64::max);
+    let arm_energy = (arm_max / EFFORT_IMPACT_THRESHOLD).min(1.0);
+
+    let speed = (odom_vel.linear_x.powi(2) + (odom_vel.angular_z * 0.3).powi(2)).sqrt();
+    let wheel_energy = (speed / 0.5).min(1.0);
+
+    let mut sectors = [0.0f64; ENERGY_FIELD_SECTORS];
+    let mut lidar_min = [f64::INFINITY; ENERGY_FIELD_SECTORS];
+    let mut impact_detected = false;
+
+    for i in 0..ENERGY_FIELD_SECTORS {
+        lidar_min[i] = scan.sector_min[i];
+
+        let lidar_e = if scan.sector_min[i].is_finite() {
+            (1.0 - (scan.sector_min[i] / LIDAR_PROXIMITY_WARN).min(1.0)).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Arm effort contributes most to the forward and side sectors (0..3 & 5..7)
+        let arm_sector_weight = match i {
+            0 => 0.8, // front
+            1 | 7 => 0.6,
+            2 | 6 => 0.4,
+            3 | 5 => 0.2,
+            _ => 0.1, // rear
+        };
+
+        // Wheel energy radiates primarily in the direction of travel
+        let wheel_dir_weight = if odom_vel.linear_x > 0.01 {
+            match i { 0 => 1.0, 1 | 7 => 0.6, _ => 0.15 }
+        } else if odom_vel.linear_x < -0.01 {
+            match i { 4 => 1.0, 3 | 5 => 0.6, _ => 0.15 }
+        } else {
+            0.25
+        };
+
+        let combined = (lidar_e * 0.5)
+            + (arm_energy * arm_sector_weight * 0.3)
+            + (wheel_energy * wheel_dir_weight * 0.2);
+        sectors[i] = combined.min(1.0);
+
+        if scan.sector_min[i].is_finite() && scan.sector_min[i] < LIDAR_PROXIMITY_CRIT {
+            impact_detected = true;
+        }
+    }
+
+    if arm_energy > 0.95 {
+        impact_detected = true;
+    }
+
+    let total = sectors.iter().copied().fold(0.0f64, f64::max);
+
+    let level = if impact_detected || total > 0.85 {
+        "critical"
+    } else if total > 0.55 {
+        "warning"
+    } else if total > 0.25 {
+        "caution"
+    } else {
+        "clear"
+    };
+
+    EnergyField {
+        sectors,
+        arm_energy,
+        wheel_energy,
+        lidar_min,
+        total,
+        level,
+        impact_detected,
+    }
+}
+
+fn parse_scan_to_sectors(msg: &Value) -> ScanCache {
+    let mut cache = ScanCache {
+        sector_min: [f64::INFINITY; ENERGY_FIELD_SECTORS],
+    };
+
+    let angle_min = msg.get("angle_min").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let angle_inc = msg.get("angle_increment").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let ranges = match msg.get("ranges").and_then(|v| v.as_array()) {
+        Some(r) => r,
+        None => return cache,
+    };
+    let range_min = msg.get("range_min").and_then(|v| v.as_f64()).unwrap_or(0.05);
+    let range_max = msg.get("range_max").and_then(|v| v.as_f64()).unwrap_or(30.0);
+
+    if angle_inc.abs() < 1e-9 {
+        return cache;
+    }
+
+    let sector_size = std::f64::consts::TAU / ENERGY_FIELD_SECTORS as f64;
+
+    for (i, rv) in ranges.iter().enumerate() {
+        let r = match rv.as_f64() {
+            Some(r) if r >= range_min && r <= range_max => r,
+            _ => continue,
+        };
+        // Angle relative to robot front (0 = forward, positive = CCW).
+        // LaserScan angles are in the sensor frame; we map to our 8 sectors
+        // where sector 0 = front, increasing CW.
+        let angle = angle_min + (i as f64) * angle_inc;
+        // Normalise to [0, 2π) and convert CCW → CW for our sectors.
+        let cw = (-angle).rem_euclid(std::f64::consts::TAU);
+        let sector = ((cw / sector_size) as usize) % ENERGY_FIELD_SECTORS;
+        if r < cache.sector_min[sector] {
+            cache.sector_min[sector] = r;
+        }
+    }
+
+    cache
+}
+
 fn handle_ws_text(
     cfg: &GatewayConfig,
     t: &str,
@@ -449,6 +653,8 @@ fn handle_ws_text(
     skills_cache: &SkillsSnapshot,
     map_cache: &MapCache,
     pose_cache: &PoseCache,
+    scan_cache: &mut ScanCache,
+    odom_vel_cache: &mut OdomVelCache,
 ) -> Option<ImpactEvent> {
     let mut text = t.to_string();
     let mut impact: Option<ImpactEvent> = None;
@@ -521,11 +727,33 @@ fn handle_ws_text(
                     info!("[CHAT_IN] 🎤 \"{text}\"");
                 }
 
-                // Effort-based impact detection on joint state messages
+                // Cache scan data for energy field
+                if channel == "scan" {
+                    *scan_cache = parse_scan_to_sectors(&msg);
+                }
+
+                // Cache odom velocity for energy field
+                if channel == "odom" {
+                    if let Some(twist) = msg.get("twist").and_then(|t| t.get("twist")) {
+                        odom_vel_cache.linear_x = twist.get("linear")
+                            .and_then(|l| l.get("x"))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        odom_vel_cache.angular_z = twist.get("angular")
+                            .and_then(|a| a.get("z"))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
+
+                // Effort-based impact detection + energy field on joint state messages
+                let mut arm_efforts_vec: Vec<f64> = Vec::new();
                 if channel == "joints" {
                     if let Some(efforts) = msg.get("effort").and_then(|v| v.as_array()) {
-                        let max_eff = efforts.iter()
+                        arm_efforts_vec = efforts.iter()
                             .filter_map(|v| v.as_f64())
+                            .collect();
+                        let max_eff = arm_efforts_vec.iter()
                             .map(|e| e.abs())
                             .fold(0.0f64, f64::max);
                         if max_eff > EFFORT_IMPACT_THRESHOLD {
@@ -533,12 +761,39 @@ fn handle_ws_text(
                                 .and_then(|v| v.as_array())
                                 .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
                                 .unwrap_or_default();
-                            let eff: Vec<f64> = efforts.iter()
-                                .filter_map(|v| v.as_f64())
-                                .collect();
-                            impact = Some(ImpactEvent { positions, efforts: eff });
+                            impact = Some(ImpactEvent { positions, efforts: arm_efforts_vec.clone() });
                         }
                     }
+
+                    // Compute and broadcast energy field on every joint update
+                    let field = compute_energy_field(&arm_efforts_vec, odom_vel_cache, scan_cache);
+                    let field_line = json!({
+                        "channel": "energy_field",
+                        "sectors": field.sectors,
+                        "arm_energy": field.arm_energy,
+                        "wheel_energy": field.wheel_energy,
+                        "lidar_min": field.lidar_min,
+                        "total": field.total,
+                        "level": field.level,
+                        "impact_detected": field.impact_detected,
+                    }).to_string() + "\n";
+                    let _ = broadcast_tx.send(field_line);
+                }
+
+                // Also broadcast energy field on scan updates
+                if channel == "scan" {
+                    let field = compute_energy_field(&arm_efforts_vec, odom_vel_cache, scan_cache);
+                    let field_line = json!({
+                        "channel": "energy_field",
+                        "sectors": field.sectors,
+                        "arm_energy": field.arm_energy,
+                        "wheel_energy": field.wheel_energy,
+                        "lidar_min": field.lidar_min,
+                        "total": field.total,
+                        "level": field.level,
+                        "impact_detected": field.impact_detected,
+                    }).to_string() + "\n";
+                    let _ = broadcast_tx.send(field_line);
                 }
 
                 let line = wrap_telemetry(cfg, topic.to_string(), msg);
@@ -548,6 +803,7 @@ fn handle_ws_text(
                     "pose" => { let _ = pose_watch.send(line); }
                     "odom" => { let _ = odom_watch.send(line); }
                     "map" => { let _ = map_watch.send(line); }
+                    "scan" => { /* routed via energy_field, don't flood raw scan data */ }
                     _ => { let _ = broadcast_tx.send(line); }
                 }
                 return impact;
@@ -583,6 +839,21 @@ async fn write_brain_tts(write: &mut WsWrite, cfg: &GatewayConfig, text: String)
     let p = rosbridge::publish(
         format!("p{}", uuid::Uuid::new_v4()),
         &cfg.topic_brain_tts,
+        msg,
+    );
+    let s = serde_json::to_string(&p)?;
+    write
+        .send(Message::Text(s.into()))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn write_chat_in(write: &mut WsWrite, cfg: &GatewayConfig, text: String) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+    let msg = json!({ "data": text });
+    let p = rosbridge::publish(
+        format!("p{}", uuid::Uuid::new_v4()),
+        &cfg.topic_chat_in,
         msg,
     );
     let s = serde_json::to_string(&p)?;
@@ -682,7 +953,7 @@ async fn drive_task(
                 let cmd = format!(
                     r#"{{"op":"cmd_vel","linear_x":{v},"angular_z":{w}}}"#
                 );
-                if ws_tx.send(GatewayToRobot::IpcLine(cmd)).is_err() {
+                if ws_tx.send(GatewayToRobot::IpcLine { line: cmd, source: IpcSource::Internal }).is_err() {
                     final_state = "error";
                     break;
                 }
@@ -701,9 +972,10 @@ async fn drive_task(
     }
 
     // Always send a stop command on exit
-    let _ = ws_tx.send(GatewayToRobot::IpcLine(
-        r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
-    ));
+    let _ = ws_tx.send(GatewayToRobot::IpcLine {
+        line: r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
+        source: IpcSource::Internal,
+    });
     push(serde_json::json!({"channel": "drive_status", "state": final_state, "progress": if final_state == "done" { 1.0_f64 } else { progress as f64 / total as f64 }}));
 }
 
@@ -806,6 +1078,13 @@ async fn robot_connection_loop(
     let mut drive_warn_throttle = std::time::Instant::now() - std::time::Duration::from_secs(60);
     let mut last_impact_at: Option<std::time::Instant> = None;
     let mut impact_arm_disabled = false;
+    let mut scan_cache = ScanCache::default();
+    let mut odom_vel_cache = OdomVelCache::default();
+
+    // Priority: timestamp of last arm-related command from brain-rot.
+    // While brain-rot is actively commanding the arm, lower-priority sources
+    // (conductor, unknown) are suppressed.
+    let mut last_brain_rot_arm_at: Option<std::time::Instant> = None;
 
     // In-process IK solver — no external Python node required.
     kinematics::log_rest_pose();
@@ -826,14 +1105,14 @@ async fn robot_connection_loop(
             m = read.next() => {
                 match m {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                        let impact = handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                        let impact = handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2, &mut scan_cache, &mut odom_vel_cache);
                         if let Some(ev) = impact {
                             handle_impact(ev, &mut write, &cfg, &self_active_arm, &broadcast_tx, &mut last_impact_at, &mut impact_arm_disabled).await;
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
                         if let Ok(s) = String::from_utf8(b.to_vec()) {
-                            let impact = handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                            let impact = handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2, &mut scan_cache, &mut odom_vel_cache);
                             if let Some(ev) = impact {
                                 handle_impact(ev, &mut write, &cfg, &self_active_arm, &broadcast_tx, &mut last_impact_at, &mut impact_arm_disabled).await;
                             }
@@ -857,7 +1136,13 @@ async fn robot_connection_loop(
             }
             cmd = ws_rx.recv() => {
                 match cmd {
-                    Some(GatewayToRobot::IpcLine(cmd_line)) => {
+                    Some(GatewayToRobot::IpcLine { line: cmd_line, source }) => {
+                        let brain_rot_has_priority = source != IpcSource::BrainRot
+                            && source != IpcSource::Internal
+                            && last_brain_rot_arm_at
+                                .map(|t| t.elapsed().as_secs_f64() < BRAIN_ROT_ARM_PRIORITY_SECS)
+                                .unwrap_or(false);
+
                         match serde_json::from_str::<IpcCommand>(&cmd_line) {
                             Ok(IpcCommand::CmdVel { linear_x, angular_z }) => {
                                 match write_cmd_vel(&mut write, &cfg, linear_x, angular_z).await {
@@ -871,6 +1156,12 @@ async fn robot_connection_loop(
                                 }
                             }
                             Ok(IpcCommand::ArmCartesian { x, y, z, up_axis }) => {
+                                if source == IpcSource::BrainRot {
+                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                } else if brain_rot_has_priority {
+                                    debug!("arm_cartesian from {source} dropped (brain-rot has priority)");
+                                    continue;
+                                }
                                 if !self_active_arm.load(Ordering::Relaxed) {
                                     continue;
                                 }
@@ -928,6 +1219,12 @@ async fn robot_connection_loop(
                             Ok(IpcCommand::ArmCartesianWorld {
                                 x, y, z, base_x, base_y, base_theta, up_axis,
                             }) => {
+                                if source == IpcSource::BrainRot {
+                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                } else if brain_rot_has_priority {
+                                    debug!("arm_cartesian_world from {source} dropped (brain-rot has priority)");
+                                    continue;
+                                }
                                 if !self_active_arm.load(Ordering::Relaxed) {
                                     continue;
                                 }
@@ -995,6 +1292,12 @@ async fn robot_connection_loop(
                                 });
                             }
                             Ok(IpcCommand::ArmJointState { position }) => {
+                                if source == IpcSource::BrainRot {
+                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                } else if brain_rot_has_priority {
+                                    debug!("arm_joint_state from {source} dropped (brain-rot has priority)");
+                                    continue;
+                                }
                                 if !self_active_arm.load(Ordering::Relaxed) {
                                     continue;
                                 }
@@ -1014,8 +1317,16 @@ async fn robot_connection_loop(
                                 }
                             }
                             Ok(IpcCommand::SelfActiveArm { enabled }) => {
-                                self_active_arm.store(enabled, Ordering::Relaxed);
-                                info!("IPC self_active_arm = {enabled} (arm_joint_state from IPC {})", if enabled { "applied" } else { "blocked" });
+                                if source == IpcSource::BrainRot {
+                                    last_brain_rot_arm_at = Some(std::time::Instant::now());
+                                    self_active_arm.store(enabled, Ordering::Relaxed);
+                                    info!("IPC self_active_arm = {enabled} from {source}");
+                                } else if brain_rot_has_priority {
+                                    debug!("self_active_arm from {source} dropped (brain-rot has priority)");
+                                } else {
+                                    self_active_arm.store(enabled, Ordering::Relaxed);
+                                    info!("IPC self_active_arm = {enabled} from {source}");
+                                }
                             }
                             Ok(IpcCommand::BrainTts { text }) => {
                                 let preview: String = text.chars().take(80).collect();
@@ -1027,6 +1338,18 @@ async fn robot_connection_loop(
                                 );
                                 if let Err(e) = write_brain_tts(&mut write, &cfg, text).await {
                                     error!("write brain_tts: {e}");
+                                }
+                            }
+                            Ok(IpcCommand::ChatIn { text }) => {
+                                let preview: String = text.chars().take(80).collect();
+                                info!(
+                                    "IPC chat_in -> {} ({} chars): {:?}",
+                                    cfg.topic_chat_in,
+                                    text.len(),
+                                    preview
+                                );
+                                if let Err(e) = write_chat_in(&mut write, &cfg, text).await {
+                                    error!("write chat_in: {e}");
                                 }
                             }
                             Ok(IpcCommand::NeckJointState { angle_deg }) => {
@@ -1275,7 +1598,7 @@ fn parse_audio_udp_payload(buf: &[u8]) -> (u64, &[u8]) {
 }
 
 async fn handle_ipc_client(
-    stream: TcpStream,
+    stream: UnixStream,
     mut broadcast_rx: broadcast::Receiver<String>,
     mut image_rx: broadcast::Receiver<String>,
     mut audio_rx: broadcast::Receiver<String>,
@@ -1289,6 +1612,7 @@ async fn handle_ipc_client(
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let mut line = String::new();
+    let mut source = IpcSource::Unknown;
 
     loop {
         tokio::select! {
@@ -1355,6 +1679,21 @@ async fn handle_ipc_client(
                             // Intercept audio_chunk ops: re-broadcast as channel:"audio"
                             // so other IPC clients (e.g. brain-rot) receive the raw PCM.
                             // Audio chunks are never forwarded to rosbridge.
+                            // Intercept identify ops: set source for priority tagging.
+                            if trimmed.contains("\"identify\"") {
+                                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                                    if v.get("op").and_then(|x| x.as_str()) == Some("identify") {
+                                        source = match v.get("source").and_then(|x| x.as_str()) {
+                                            Some("brain-rot" | "brain_rot") => IpcSource::BrainRot,
+                                            Some("conductor") => IpcSource::Conductor,
+                                            _ => IpcSource::Unknown,
+                                        };
+                                        info!("IPC client identified as {source}");
+                                        line.clear();
+                                        continue;
+                                    }
+                                }
+                            }
                             if trimmed.contains("\"audio_chunk\"") {
                                 if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                                     if v.get("op").and_then(|x| x.as_str()) == Some("audio_chunk") {
@@ -1371,7 +1710,7 @@ async fn handle_ipc_client(
                                     }
                                 }
                             }
-                            if ws_tx.send(GatewayToRobot::IpcLine(trimmed.to_string())).is_err() {
+                            if ws_tx.send(GatewayToRobot::IpcLine { line: trimmed.to_string(), source }).is_err() {
                                 break;
                             }
                         }
@@ -1422,7 +1761,7 @@ async fn skills_ipc_rosbridge_call(
 }
 
 async fn handle_skills_client(
-    stream: TcpStream,
+    stream: UnixStream,
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     pending: PendingReplies,
     skills_cache: SkillsSnapshot,
@@ -1549,7 +1888,7 @@ async fn handle_skills_client(
                 self_active_arm.store(false, Ordering::Relaxed);
                 // 3. Publish a zero-velocity cmd_vel to the robot.
                 let stop_cmd = r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string();
-                if ws_tx.send(GatewayToRobot::IpcLine(stop_cmd)).is_err() {
+                if ws_tx.send(GatewayToRobot::IpcLine { line: stop_cmd, source: IpcSource::Internal }).is_err() {
                     warn!("estop: ws_tx channel closed");
                     json!({"id": id, "ok": false, "error": "robot channel closed"})
                 } else {
@@ -1729,9 +2068,10 @@ async fn handle_planner_request(
             if let Some(h) = handle_opt {
                 h.abort();
                 // Stop the robot
-                let _ = ws_tx.send(GatewayToRobot::IpcLine(
-                    r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
-                ));
+                let _ = ws_tx.send(GatewayToRobot::IpcLine {
+                    line: r#"{"op":"cmd_vel","linear_x":0.0,"angular_z":0.0}"#.to_string(),
+                    source: IpcSource::Internal,
+                });
                 // Clear nav_path on telemetry and planner clients
                 let _ = telemetry_tx.send(json!({
                     "channel": "nav_path", "topic": "/nav/path",
@@ -1766,7 +2106,7 @@ async fn handle_planner_request(
 /// Drive ops share state with the gateway via `map_cache`, `pose_cache`, and
 /// `drive_handle` so they are consistent with the telemetry IPC drive commands.
 async fn handle_planner_client(
-    stream: TcpStream,
+    stream: UnixStream,
     mut planner_rx: broadcast::Receiver<String>,
     ws_tx: mpsc::UnboundedSender<GatewayToRobot>,
     map_cache: MapCache,
@@ -1966,8 +2306,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    let listener = TcpListener::bind(&cfg.ipc_telemetry)
-        .await
+    let _ = std::fs::remove_file(&cfg.ipc_telemetry);
+    let listener = UnixListener::bind(&cfg.ipc_telemetry)
         .with_context(|| format!("bind telemetry IPC {}", cfg.ipc_telemetry))?;
     let planner_log = if cfg.disable_planner_ipc {
         "disabled (standalone robot-planner may use ROBOT_PLANNER_IPC)".to_string()
@@ -1994,8 +2334,8 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, addr)) => {
-                    info!("telemetry IPC client from {addr}");
+                Ok((stream, _addr)) => {
+                    info!("telemetry IPC client connected");
                     let rx = broadcast_tx2.subscribe();
                     let img_rx = image_tx2.subscribe();
                     let aud_rx = audio_tx2.subscribe();
@@ -2015,8 +2355,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    let skills_listener = TcpListener::bind(&cfg.ipc_skills)
-        .await
+    let _ = std::fs::remove_file(&cfg.ipc_skills);
+    let skills_listener = UnixListener::bind(&cfg.ipc_skills)
         .with_context(|| format!("bind skills IPC {}", cfg.ipc_skills))?;
     let ws_tx3 = ws_tx.clone();
     let pend3 = pending.clone();
@@ -2026,8 +2366,8 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         loop {
             match skills_listener.accept().await {
-                Ok((stream, addr)) => {
-                    info!("skills IPC client from {addr}");
+                Ok((stream, _addr)) => {
+                    info!("skills IPC client connected");
                     let tx = ws_tx3.clone();
                     let p = pend3.clone();
                     let c = cache3.clone();
@@ -2045,8 +2385,8 @@ async fn main() -> Result<()> {
 
     // ── Planner IPC listener (optional; standalone `robot-planner` may bind instead) ──
     if !cfg.disable_planner_ipc {
-        let planner_listener = TcpListener::bind(&cfg.ipc_planner)
-            .await
+        let _ = std::fs::remove_file(&cfg.ipc_planner);
+        let planner_listener = UnixListener::bind(&cfg.ipc_planner)
             .with_context(|| format!("bind planner IPC {}", cfg.ipc_planner))?;
         let ws_tx4 = ws_tx.clone();
         let map4 = map_cache.clone();
@@ -2057,8 +2397,8 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             loop {
                 match planner_listener.accept().await {
-                    Ok((stream, addr)) => {
-                        info!("planner IPC client from {addr}");
+                    Ok((stream, _addr)) => {
+                        info!("planner IPC client connected");
                         let rx = planner_tx4.subscribe();
                         let tx = ws_tx4.clone();
                         let mc = map4.clone();
@@ -2085,5 +2425,5 @@ async fn main() -> Result<()> {
 }
 
 // NOTE: kinematics and planner modules are provided by the `robot-planner` workspace crate.
-// brain-rot and conductor-ui can connect to the planner IPC port (default 127.0.0.1:9845)
+// brain-rot and conductor-ui can connect to the planner IPC socket (default /tmp/rg-planner.sock)
 // to query FK/IK and control navigation independently of the telemetry IPC.

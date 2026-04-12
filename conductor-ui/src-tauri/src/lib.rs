@@ -1,11 +1,12 @@
-use std::io::{BufRead, BufReader as StdBufReader};
+use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
+use base64::Engine as _;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 
 #[cfg(windows)]
@@ -151,8 +152,8 @@ fn assert_process_stayed_alive(name: &str, child: &mut Child) -> Result<(), Stri
     match child.try_wait() {
         Ok(Some(status)) => Err(format!(
             "{name} exited immediately ({status}). \
-             Common causes: TCP port already in use (stop robot-gateway or change Planner IPC bind), \
-             or invalid bind address. Open the service log panel for stderr lines."
+             Common causes: stale socket file or invalid bind path. \
+             Open the service log panel for stderr lines."
         )),
         Ok(None) => Ok(()),
         Err(e) => Err(format!("{name}: try_wait: {e}")),
@@ -729,13 +730,13 @@ fn brain_rot_status(state: State<'_, BrainRotChild>) -> Result<ServiceProcessSta
 
 // ---- brain-rot req-rep control ----
 
-/// One request/reply to `brain-rot` control TCP (default `127.0.0.1:9844`): one JSON line in, one line out.
+/// One request/reply to `brain-rot` control socket (default `/tmp/br-control.sock`): one JSON line in, one line out.
 #[tauri::command]
 async fn brain_rot_control(addr: String, line: String) -> Result<String, String> {
     let addr = addr.trim();
-    let stream = TcpStream::connect(addr)
+    let stream = UnixStream::connect(addr)
         .await
-        .map_err(|e| format!("brain-rot control TCP connect {addr}: {e}"))?;
+        .map_err(|e| format!("brain-rot control connect {addr}: {e}"))?;
     let (read_half, mut write_half) = stream.into_split();
     let mut payload = line;
     if !payload.ends_with('\n') {
@@ -759,9 +760,9 @@ async fn brain_rot_control(addr: String, line: String) -> Result<String, String>
 #[tauri::command]
 async fn skills_invoke(addr: String, line: String) -> Result<String, String> {
     let addr = addr.trim();
-    let stream = TcpStream::connect(addr)
+    let stream = UnixStream::connect(addr)
         .await
-        .map_err(|e| format!("skills TCP connect {addr}: {e}"))?;
+        .map_err(|e| format!("skills connect {addr}: {e}"))?;
     let (read_half, mut write_half) = stream.into_split();
     let mut payload = line;
     if !payload.ends_with('\n') {
@@ -784,7 +785,7 @@ async fn skills_invoke(addr: String, line: String) -> Result<String, String> {
 #[tauri::command]
 async fn planner_invoke(addr: String, line: String) -> Result<String, String> {
     let addr = addr.trim();
-    let stream = TcpStream::connect(addr)
+    let stream = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|e| format!("planner TCP connect {addr}: {e}"))?;
     let (read_half, mut write_half) = stream.into_split();
@@ -843,11 +844,15 @@ fn abort_gateway(state: &GatewayState) {
 async fn gateway_connect(app: AppHandle, state: State<'_, GatewayState>, addr: String) -> Result<(), String> {
     abort_gateway(&*state);
 
-    let stream = TcpStream::connect(addr.trim())
+    let stream = UnixStream::connect(addr.trim())
         .await
-        .map_err(|e| format!("TCP connect: {e}"))?;
+        .map_err(|e| format!("Unix socket connect: {e}"))?;
     let (read_half, write_half) = stream.into_split();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    // Identify this client so the gateway knows it's lower priority than brain-rot.
+    tx.send(r#"{"op":"identify","source":"conductor"}"#.to_string())
+        .map_err(|e| format!("identify send: {e}"))?;
 
     let write_handle = tokio::spawn(async move {
         let mut write_half = write_half;
@@ -914,6 +919,160 @@ fn gateway_disconnect(state: State<'_, GatewayState>) -> Result<(), String> {
     Ok(())
 }
 
+// ---- Local Whisper STT (whisper-cpp via CLI) ----
+
+fn resolve_whisper_cli() -> Option<PathBuf> {
+    let candidates = [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+        "/opt/homebrew/bin/whisper-cpp",
+        "/usr/local/bin/whisper-cpp",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("which")
+        .arg("whisper-cli")
+        .output()
+    {
+        if output.status.success() {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_whisper_model() -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let candidates = [
+        format!("{home}/.cache/whisper/ggml-tiny.en.bin"),
+        format!("{home}/.cache/whisper/ggml-tiny.bin"),
+        format!("{home}/.cache/whisper/ggml-base.en.bin"),
+        "/opt/homebrew/share/whisper-cpp/models/ggml-tiny.en.bin".to_string(),
+        "/usr/local/share/whisper-cpp/models/ggml-tiny.en.bin".to_string(),
+    ];
+    for c in candidates {
+        let p = PathBuf::from(&c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn write_wav_header(w: &mut impl Write, pcm_len: u32, sample_rate: u32) -> std::io::Result<()> {
+    let channels: u16 = 1;
+    let bits: u16 = 16;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
+    let block_align = channels * bits / 8;
+    let data_size = pcm_len;
+    let file_size = 36 + data_size;
+    w.write_all(b"RIFF")?;
+    w.write_all(&file_size.to_le_bytes())?;
+    w.write_all(b"WAVE")?;
+    w.write_all(b"fmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;      // PCM
+    w.write_all(&channels.to_le_bytes())?;
+    w.write_all(&sample_rate.to_le_bytes())?;
+    w.write_all(&byte_rate.to_le_bytes())?;
+    w.write_all(&block_align.to_le_bytes())?;
+    w.write_all(&bits.to_le_bytes())?;
+    w.write_all(b"data")?;
+    w.write_all(&data_size.to_le_bytes())?;
+    Ok(())
+}
+
+/// Transcribe raw PCM audio (s16le mono) using local whisper-cli.
+/// Returns the transcribed text, or an error if whisper-cli is unavailable.
+#[tauri::command]
+async fn whisper_transcribe(audio_b64: String, sample_rate: Option<u32>) -> Result<String, String> {
+    let sr = sample_rate.unwrap_or(16_000);
+    let pcm = base64::engine::general_purpose::STANDARD
+        .decode(&audio_b64)
+        .map_err(|e| format!("base64 decode: {e}"))?;
+    if pcm.is_empty() {
+        return Ok(String::new());
+    }
+
+    let cli = resolve_whisper_cli()
+        .ok_or_else(|| "whisper-cli not found. Install: brew install whisper-cpp".to_string())?;
+    let model = resolve_whisper_model()
+        .ok_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!(
+                "Whisper model not found. Download it:\n\
+                 mkdir -p {home}/.cache/whisper && \\\n\
+                 curl -L -o {home}/.cache/whisper/ggml-tiny.en.bin \\\n\
+                   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
+            )
+        })?;
+
+    let tmp_dir = std::env::temp_dir();
+    let wav_path = tmp_dir.join("conductor_mic_input.wav");
+
+    {
+        let mut f = std::fs::File::create(&wav_path)
+            .map_err(|e| format!("create tmp wav: {e}"))?;
+        write_wav_header(&mut f, pcm.len() as u32, sr)
+            .map_err(|e| format!("write wav header: {e}"))?;
+        f.write_all(&pcm)
+            .map_err(|e| format!("write wav pcm: {e}"))?;
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new(&cli)
+            .arg("-m")
+            .arg(&model)
+            .arg("-f")
+            .arg(&wav_path)
+            .arg("--no-timestamps")
+            .arg("-l")
+            .arg("en")
+            .arg("--no-prints")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("whisper-cli exec: {e}"))?;
+
+        let _ = std::fs::remove_file(&wav_path);
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("whisper-cli failed ({}): {stderr}", output.status));
+        }
+
+        let text = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .trim_start_matches("[BLANK_AUDIO]")
+            .trim()
+            .to_string();
+        Ok(text)
+    })
+    .await
+    .map_err(|e| format!("spawn_blocking: {e}"))??;
+
+    Ok(result)
+}
+
+#[tauri::command]
+fn whisper_available() -> Result<serde_json::Value, String> {
+    let cli = resolve_whisper_cli();
+    let model = resolve_whisper_model();
+    let ready = cli.is_some() && model.is_some();
+    Ok(serde_json::json!({
+        "cli": cli.map(|p| p.to_string_lossy().to_string()),
+        "model": model.map(|p| p.to_string_lossy().to_string()),
+        "ready": ready,
+    }))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -945,6 +1104,8 @@ pub fn run() {
             brain_rot_start,
             brain_rot_stop,
             brain_rot_status,
+            whisper_transcribe,
+            whisper_available,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Conductor")

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 use tracing::{info, warn};

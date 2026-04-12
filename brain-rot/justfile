@@ -1,5 +1,5 @@
 # Camera IPC → Gemini → brain_tts (`brain-rot`). Invoke: `just brain-rot::…`
-# Requires `robot-gateway` telemetry IPC (default 127.0.0.1:9842). Uses `invocation_directory()` so run `just` from the repo root (finds `./secret.env`).
+# Requires `robot-gateway` telemetry IPC (default /tmp/rg-telemetry.sock). Uses `invocation_directory()` so run `just` from the repo root (finds `./secret.env`).
 
 [private]
 _default:

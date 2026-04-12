@@ -1,5 +1,5 @@
 //! Standalone planner IPC: FK / IK / whole-body IK over TCP NDJSON (same wire format as
-//! `robot-gateway`’s planner port). Navigation (`drive_to`, …) requires ROS + map in
+//! `robot-gateway`'s planner socket). Navigation (`drive_to`, …) requires ROS + map in
 //! **robot-gateway** — this process returns explicit errors for those ops.
 
 use std::io::ErrorKind;
@@ -67,7 +67,6 @@ enum PlannerRequest {
     },
     DriveTo {
         id: String,
-        // Parsed from JSON for API parity with robot-gateway; navigation is not supported here.
         #[allow(dead_code)]
         goal_x: f64,
         #[allow(dead_code)]
@@ -189,8 +188,8 @@ async fn main() -> anyhow::Result<()> {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
             anyhow::bail!(
-                "address in use ({addr}): robot-gateway binds this port by default. \
-                 Use the gateway’s planner only, or start gateway with `--no-planner` / env `ROBOT_GATEWAY_NO_PLANNER=1` / YAML `ipc.disable_planner: true`, then run robot-planner again; or use `--bind` / `ROBOT_PLANNER_IPC` for a different port."
+                "address in use ({addr}): another process is already listening. \
+                 Use `--bind` / `ROBOT_PLANNER_IPC` to pick a different address."
             );
         }
         Err(e) => return Err(e.into()),

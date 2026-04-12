@@ -22,6 +22,13 @@ import {
 import { playNeckMotionPreset } from "./neckMotionPlayback";
 import { parseAudioTelemetryLine, pcm16MonoRms } from "./audioTelemetry";
 import { IpcAudioSpeaker } from "./ipcAudioSpeaker";
+import {
+  CHARACTER,
+  RULES,
+  SKILLS,
+  MEMORY,
+  configParseError,
+} from "./personalityConfig";
 
 type TelemetryLine = {
   channel: string;
@@ -51,6 +58,42 @@ const JOINT_CTRL_DEFS = [
   { name: "joint6", min: -0.8727, max: 0.3491 },
 ] as const;
 
+/** Skills palette — loaded from config/skills.yaml at build time.
+ *  Each entry maps to a quick-launch button in the UI. */
+const SKILLS_PALETTE: SkillInfo[] = [
+  { id: "local/arm_zero_position", name: "arm_zero_position", type: "code", guidelines: "Move arm to zero/home position (all joints 0 rad).", inputs_json: '{"duration":"int"}' },
+  { id: "local/arm_move_to_xyz", name: "arm_move_to_xyz", type: "code", guidelines: "Move arm end-effector to Cartesian (x,y,z) in meters.", inputs_json: '{"x":"float","y":"float","z":"float","roll":"float","pitch":"float","yaw":"float","duration":"int"}' },
+  { id: "local/arm_circle_motion", name: "arm_circle_motion", type: "code", guidelines: "Trace a circle in YZ plane.", inputs_json: '{"center_x":"float","center_y":"float","center_z":"float","radius":"float","num_loops":"int","points_per_loop":"int","duration_per_point":"float"}' },
+  { id: "local/arm_utils", name: "arm_utils", type: "code", guidelines: "Low-level arm: torque_on, torque_off, reboot_arm.", inputs_json: '{"command":"str"}' },
+  { id: "local/arm_draw_image_as_waypoints", name: "arm_draw_image_as_waypoints", type: "code", guidelines: "Draw an image as arm waypoints.", inputs_json: '{}' },
+  { id: "innate-os/head_emotion", name: "head_emotion", type: "code", guidelines: "Express emotion via head tilt.", inputs_json: '{"emotion":"str","repeat":"int"}' },
+  { id: "innate-os/navigate_to_position", name: "navigate_to_position", type: "code", guidelines: "Navigate to (x,y,theta) in radians.", inputs_json: '{"x":"float","y":"float","theta":"float","local_frame":"bool"}' },
+  { id: "innate-os/navigate_with_vision", name: "navigate_with_vision", type: "code", guidelines: "Vision-guided navigation with natural language.", inputs_json: '{"instruction":"str"}' },
+  { id: "innate-os/send_email", name: "send_email", type: "code", guidelines: "Send emergency email notification.", inputs_json: '{"subject":"str","message":"str","recipients":"list[str] | str"}' },
+  { id: "innate-os/send_picture_via_email", name: "send_picture_via_email", type: "code", guidelines: "Email with robot camera view attached.", inputs_json: '{"subject":"str","message":"str","recipient":"str"}' },
+  { id: "innate-os/retrieve_emails", name: "retrieve_emails", type: "code", guidelines: "Retrieve recent emails.", inputs_json: '{"count":"int"}' },
+  { id: "innate-os/scan_for_objects", name: "scan_for_objects", type: "code", guidelines: "Scan surroundings for objects.", inputs_json: '{"target_object":"str"}' },
+  { id: "innate-os/wave", name: "wave", type: "replay", guidelines: "Wave replay animation.", inputs_json: '{}' },
+  { id: "innate-os/record_position", name: "record_position", type: "code", guidelines: "Record arm position for board corner.", inputs_json: '{"corner":"str"}' },
+  { id: "innate-os/recalibrate_manual", name: "recalibrate_manual", type: "code", guidelines: "Recalibrate chessboard corner (A8/H8).", inputs_json: '{"corner":"str"}' },
+  { id: "innate-os/pick_up_piece_simple", name: "pick_up_piece_simple", type: "code", guidelines: "Pick and place chess piece.", inputs_json: '{"square":"str","place_square":"str","piece":"str","is_capture":"bool","speed":"float"}' },
+  { id: "innate-os/detect_opponent_move", name: "detect_opponent_move", type: "code", guidelines: "Detect opponent chess move via camera.", inputs_json: '{"robot_color":"str"}' },
+  { id: "innate-os/update_chess_state", name: "update_chess_state", type: "code", guidelines: "Apply UCI move to game state.", inputs_json: '{"move_uci":"str"}' },
+  { id: "innate-os/reset_chess_game", name: "reset_chess_game", type: "code", guidelines: "Reset chess to starting position.", inputs_json: '{"robot_color":"str"}' },
+  { id: "local/hello_mars", name: "hello_mars", type: "code", guidelines: "Sanity-check skill.", inputs_json: '{"name":"str","pause_s":"float"}' },
+  { id: "innate-os/pick_socks", name: "pick_socks", type: "learned", guidelines: "Learned pick-socks policy.", inputs_json: '{}', in_training: true },
+];
+
+/** Group skills by category for the palette. */
+const PALETTE_GROUPS: { label: string; filter: (s: SkillInfo) => boolean }[] = [
+  { label: "Arm", filter: (s) => s.name.startsWith("arm_") },
+  { label: "Nav", filter: (s) => s.name.startsWith("navigate") },
+  { label: "Head", filter: (s) => s.name.startsWith("head_") },
+  { label: "Email", filter: (s) => s.name.includes("email") || s.name.includes("picture_via") },
+  { label: "Chess", filter: (s) => ["pick_up_piece_simple", "detect_opponent_move", "update_chess_state", "reset_chess_game", "record_position", "recalibrate_manual"].includes(s.name) },
+  { label: "Other", filter: (s) => ["wave", "scan_for_objects", "hello_mars", "pick_socks"].includes(s.name) },
+];
+
 function parseAvailableSkillsReply(raw: string): SkillInfo[] | null {
   try {
     const j = JSON.parse(raw) as {
@@ -74,6 +117,23 @@ function formatJsonMaybe(raw: string): string {
   }
 }
 
+// Migrate stale TCP addresses from localStorage to new Unix socket / updated defaults.
+(function migrateIpcDefaults() {
+  try {
+    const migrations: Record<string, string> = {
+      conductor_ipc_telemetry: "/tmp/rg-telemetry.sock",
+      conductor_ipc_skills: "/tmp/rg-skills.sock",
+      conductor_ipc_planner: "127.0.0.1:9845",
+    };
+    for (const [key, newDefault] of Object.entries(migrations)) {
+      const v = localStorage.getItem(key);
+      if (v != null && /^\d+\.\d+\.\d+\.\d+:\d+$/.test(v.trim()) && v.trim() !== newDefault) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch { /* ignore */ }
+})();
+
 function readStoredIpcTelemetryAddr(): string {
   try {
     const v = localStorage.getItem("conductor_ipc_telemetry");
@@ -81,7 +141,7 @@ function readStoredIpcTelemetryAddr(): string {
   } catch {
     /* ignore */
   }
-  return "127.0.0.1:9842";
+  return "/tmp/rg-telemetry.sock";
 }
 
 function readStoredIpcSkillsAddr(): string {
@@ -91,7 +151,7 @@ function readStoredIpcSkillsAddr(): string {
   } catch {
     /* ignore */
   }
-  return "127.0.0.1:9843";
+  return "/tmp/rg-skills.sock";
 }
 
 function readStoredIpcPlannerAddr(): string {
@@ -561,6 +621,121 @@ function drawNavOverlay(
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   Widget — draggable, resizable, collapsible overlay panel for the 3D stage.
+   Each instance starts at a CSS-anchored position (via posClass) and switches
+   to explicit top/left once the user drags it. Click brings to front.
+   ═══════════════════════════════════════════════════════════════════════════ */
+let _widgetZ = 100;
+
+function Widget({
+  title,
+  titleExtra,
+  defaultW,
+  defaultH,
+  minW = 120,
+  minH = 60,
+  defaultOpen = true,
+  posClass,
+  children,
+  className,
+}: {
+  title: React.ReactNode;
+  titleExtra?: React.ReactNode;
+  defaultW: number;
+  defaultH: number;
+  minW?: number;
+  minH?: number;
+  defaultOpen?: boolean;
+  posClass?: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(defaultOpen);
+  const [freePos, setFreePos] = useState<{ x: number; y: number } | null>(null);
+  const [size, setSize] = useState({ w: defaultW, h: defaultH });
+  const [z, setZ] = useState(() => ++_widgetZ);
+  const interaction = useRef<
+    | { mode: "drag"; sx: number; sy: number; ox: number; oy: number }
+    | { mode: "resize"; sx: number; sy: number; ow: number; oh: number }
+    | null
+  >(null);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const d = interaction.current;
+      if (!d) return;
+      if (d.mode === "drag") {
+        setFreePos({ x: d.ox + e.clientX - d.sx, y: d.oy + e.clientY - d.sy });
+      } else {
+        setSize({
+          w: Math.max(minW, d.ow + e.clientX - d.sx),
+          h: Math.max(minH, d.oh + e.clientY - d.sy),
+        });
+      }
+    };
+    const onUp = () => { interaction.current = null; };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [minW, minH]);
+
+  const bringToFront = () => setZ(++_widgetZ);
+
+  const onHeaderDown = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.preventDefault();
+    bringToFront();
+    const el = ref.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pr = (el.offsetParent as HTMLElement)?.getBoundingClientRect() ?? { left: 0, top: 0 };
+    interaction.current = {
+      mode: "drag",
+      sx: e.clientX, sy: e.clientY,
+      ox: rect.left - pr.left, oy: rect.top - pr.top,
+    };
+  };
+
+  const onResizeDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    bringToFront();
+    interaction.current = {
+      mode: "resize",
+      sx: e.clientX, sy: e.clientY,
+      ow: size.w, oh: size.h,
+    };
+  };
+
+  const style: React.CSSProperties = { zIndex: z };
+  if (freePos) { style.left = freePos.x; style.top = freePos.y; }
+  if (open) { style.width = size.w; style.height = size.h; }
+
+  return (
+    <div
+      ref={ref}
+      className={`widget${freePos ? " widget--free" : ""}${open ? " widget--open" : ""} ${posClass ?? ""} ${className ?? ""}`}
+      style={style}
+      onMouseDown={bringToFront}
+    >
+      <div className="widget__header" onMouseDown={onHeaderDown}>
+        <span className="widget__title">{title}</span>
+        {titleExtra}
+        <button type="button" className="widget__collapse" onClick={() => setOpen((o) => !o)}>
+          {open ? "▼" : "▲"}
+        </button>
+      </div>
+      {open && <div className="widget__body">{children}</div>}
+      {open && <div className="widget__resize" onMouseDown={onResizeDown} />}
+    </div>
+  );
+}
+
 export default function App() {
   const [addr, setAddr] = useState(readStoredIpcTelemetryAddr);
   const [connected, setConnected] = useState(false);
@@ -572,6 +747,17 @@ export default function App() {
     effort: number[];
   } | null>(null);
   const [jointHistory, setJointHistory] = useState<JointSample[]>([]);
+  /** Energy field fusing arm torque, wheel effort, and lidar proximity. */
+  const [energyField, setEnergyField] = useState<{
+    sectors: number[];
+    arm_energy: number;
+    wheel_energy: number;
+    lidar_min: number[];
+    total: number;
+    level: string;
+    impact_detected: boolean;
+  } | null>(null);
+  const energyFieldRef = useRef(energyField);
   /** When false, joint charts are hidden and history is not accumulated (saves CPU). */
   const [plottingEnabled, setPlottingEnabled] = useState(false);
   const plottingEnabledRef = useRef(false);
@@ -614,6 +800,8 @@ export default function App() {
     channel: string;
     topic: string;
   } | null>(null);
+  const pendingPreviewRef = useRef<{ meta: { channel: string; topic: string } | null; preview: string } | null>(null);
+  const previewRafRef = useRef<number | null>(null);
   const [ipcMsgCount, setIpcMsgCount] = useState(0);
   const [ipcHz, setIpcHz] = useState(0);
   const ipcHzWindowRef = useRef(0);
@@ -722,8 +910,8 @@ export default function App() {
     return false;
   });
   const jointLiveRef = useRef(jointLive);
-  /** `brain-rot` control req-rep TCP (default <code className="mono">127.0.0.1:9844</code>). */
-  const [brainRotAddr, setBrainRotAddr] = useState("127.0.0.1:9844");
+  /** `brain-rot` control req-rep socket (default <code className="mono">/tmp/br-control.sock</code>). */
+  const [brainRotAddr, setBrainRotAddr] = useState("/tmp/br-control.sock");
   const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
 
   // ── AI agent timeline (brain_trace channel from brain-rot → gateway) ──────
@@ -741,8 +929,30 @@ export default function App() {
   // ── Speech transcript log (channel:"transcript" from /brain/chat_in) ────────
   type TranscriptEntry = { ts: number; text: string };
   const [transcriptLog, setTranscriptLog] = useState<TranscriptEntry[]>([]);
-  const [transcriptOpen, setTranscriptOpen] = useState(true);
   const transcriptMaxEntries = 100;
+
+  // ── Mac mic STT (local Whisper via Tauri) ────────────────────────────────
+  const [micListening, setMicListening] = useState(false);
+  const [micTranscribing, setMicTranscribing] = useState(false);
+  const [whisperReady, setWhisperReady] = useState<boolean | null>(null);
+  const [whisperInfo, setWhisperInfo] = useState<string | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micContextRef = useRef<AudioContext | null>(null);
+  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const micBufferRef = useRef<Float32Array[]>([]);
+  const micSilenceCountRef = useRef(0);
+  const micSpeakingRef = useRef(false);
+  const MIC_SAMPLE_RATE = 16_000;
+  const MIC_SILENCE_THRESHOLD = 0.015;
+  const MIC_SILENCE_CHUNKS_TO_STOP = 30; // ~30 * 4096/16000 ≈ 7.7s of silence
+  const MIC_MIN_SPEECH_CHUNKS = 3;       // ignore very short bursts
+
+  // ── Voice stream (raw PCM → brain-rot via gateway audio_chunk) ─────────
+  const [voiceStreaming, setVoiceStreaming] = useState(false);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceContextRef = useRef<AudioContext | null>(null);
+  const voiceProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const VOICE_STREAM_SAMPLE_RATE = 24_000;
 
   // ── Mapping / Navigation status (from mode_manager topics) ───────────────
   const [navMode, setNavMode] = useState<string | null>(null);
@@ -765,12 +975,12 @@ export default function App() {
   const [rgWsUrl, setRgWsUrl] = useState("");
   const [robotIp, setRobotIp] = useState(readStoredRobotIp);
   const [rosbridgePort, setRosbridgePort] = useState(readStoredRosbridgePort);
-  const [rgIpcTel, setRgIpcTel] = useState("127.0.0.1:9842");
-  const [rgIpcSkills, setRgIpcSkills] = useState("127.0.0.1:9843");
+  const [rgIpcTel, setRgIpcTel] = useState("/tmp/rg-telemetry.sock");
+  const [rgIpcSkills, setRgIpcSkills] = useState("/tmp/rg-skills.sock");
   const [rgIpcPlanner, setRgIpcPlanner] = useState(readStoredIpcPlannerAddr);
   /** When true, gateway does not bind planner TCP so standalone robot-planner can use the same address. */
   const [rgGatewayNoPlanner, setRgGatewayNoPlanner] = useState(readStoredGatewayNoPlanner);
-  const [brIpc, setBrIpc] = useState("127.0.0.1:9842");
+  const [brIpc, setBrIpc] = useState("/tmp/rg-telemetry.sock");
   const [brCharacter, setBrCharacter] = useState("config/character.yaml");
   const [brSecrets, setBrSecrets] = useState("secret.env");
   const [serviceLogs, setServiceLogs] = useState<
@@ -779,7 +989,7 @@ export default function App() {
   const serviceLogIdRef = useRef(0);
   const logViewportRef = useRef<HTMLDivElement>(null);
   const [logPanelOpen, setLogPanelOpen] = useState(true);
-  const [logTab, setLogTab] = useState<"logs" | "timeline">("logs");
+  const [logTab, setLogTab] = useState<"logs" | "timeline" | "personality" | "skills">("logs");
   const [servicesBusy, setServicesBusy] = useState(false);
   /** When a service is running, left-panel cards can hide config fields; reset to open when it stops. */
   const [leftSvcDetailsOpen, setLeftSvcDetailsOpen] = useState({
@@ -788,15 +998,12 @@ export default function App() {
     brain: true,
     client: true,
   });
-  const [jointOverlayOpen, setJointOverlayOpen] = useState(true);
-
   /** Resizable panels: pixel widths with drag handles */
   const [leftWidth, setLeftWidth] = useState(290);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const leftWidthBeforeCollapse = useRef(290);
   const [rightWidth, setRightWidth] = useState(310);
-  const [visualsHeight, setVisualsHeight] = useState(230);
-  const draggingRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | { side: "visuals"; startY: number; startHeight: number } | null>(null);
+  const draggingRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(null);
 
   // ── Brain trace Gantt timeline data ───────────────────────────────────────
   type TimelineCycle = {
@@ -1346,6 +1553,219 @@ export default function App() {
     }
   }, [brainTtsText]);
 
+  // ── Mac mic: check whisper availability on mount ──────────────────────────
+  useEffect(() => {
+    invoke<{ ready: boolean; cli: string | null; model: string | null }>("whisper_available")
+      .then((info) => {
+        setWhisperReady(info.ready);
+        if (!info.ready) {
+          const parts: string[] = [];
+          if (!info.cli) parts.push("whisper-cli not found (brew install whisper-cpp)");
+          if (!info.model) parts.push("model not found (download ggml-tiny.en.bin to ~/.cache/whisper/)");
+          setWhisperInfo(parts.join("; "));
+        } else {
+          setWhisperInfo(`${info.cli} + ${info.model}`);
+        }
+      })
+      .catch(() => {
+        setWhisperReady(false);
+        setWhisperInfo("whisper_available check failed");
+      });
+  }, []);
+
+  // ── Mac mic: transcribe accumulated buffer via Tauri ──────────────────────
+  const transcribeBuffer = useCallback(async (chunks: Float32Array[]) => {
+    if (chunks.length === 0) return;
+    const totalLen = chunks.reduce((s, c) => s + c.length, 0);
+    if (totalLen < MIC_SAMPLE_RATE * 0.3) return; // too short (<300ms)
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (const c of chunks) { merged.set(c, off); off += c.length; }
+    // float32 → s16le
+    const pcm = new Int16Array(merged.length);
+    for (let i = 0; i < merged.length; i++) {
+      const s = Math.max(-1, Math.min(1, merged[i]));
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    const audioB64 = btoa(binary);
+
+    setMicTranscribing(true);
+    try {
+      const text = await invoke<string>("whisper_transcribe", {
+        audioB64,
+        sampleRate: MIC_SAMPLE_RATE,
+      });
+      if (text && text.length > 0 && connected) {
+        setTranscriptLog((prev) => {
+          const next = [...prev, { ts: Date.now(), text: `[mac] ${text}` }];
+          return next.length > transcriptMaxEntries ? next.slice(-transcriptMaxEntries) : next;
+        });
+        const line = JSON.stringify({ op: "chat_in", text });
+        await invoke("gateway_send", { line });
+      }
+    } catch (e) {
+      setLastError(`Whisper: ${String(e)}`);
+    } finally {
+      setMicTranscribing(false);
+    }
+  }, [connected, transcriptMaxEntries]);
+
+  // ── Mac mic: start/stop ───────────────────────────────────────────────────
+  const stopMicListening = useCallback(() => {
+    micProcessorRef.current?.disconnect();
+    micProcessorRef.current = null;
+    micContextRef.current?.close();
+    micContextRef.current = null;
+    micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    micStreamRef.current = null;
+    micBufferRef.current = [];
+    micSilenceCountRef.current = 0;
+    micSpeakingRef.current = false;
+    setMicListening(false);
+  }, []);
+
+  const startMicListening = useCallback(async () => {
+    if (!whisperReady) {
+      setLastError("Local Whisper not available — " + (whisperInfo ?? "unknown"));
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { sampleRate: MIC_SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      micStreamRef.current = stream;
+
+      const ctx = new AudioContext({ sampleRate: MIC_SAMPLE_RATE });
+      micContextRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+
+      // ScriptProcessorNode for raw PCM (deprecated but universally supported + simpler than AudioWorklet)
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      micProcessorRef.current = processor;
+
+      const transcribeBuf = transcribeBuffer;
+
+      processor.onaudioprocess = (e: AudioProcessingEvent) => {
+        const data = e.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(data.length);
+        copy.set(data);
+
+        // Simple energy-based VAD
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+        const rms = Math.sqrt(sum / data.length);
+
+        if (rms > MIC_SILENCE_THRESHOLD) {
+          micSpeakingRef.current = true;
+          micSilenceCountRef.current = 0;
+          micBufferRef.current.push(copy);
+        } else if (micSpeakingRef.current) {
+          micSilenceCountRef.current++;
+          micBufferRef.current.push(copy);
+          if (micSilenceCountRef.current >= MIC_SILENCE_CHUNKS_TO_STOP) {
+            // Speech ended — transcribe
+            if (micBufferRef.current.length >= MIC_MIN_SPEECH_CHUNKS) {
+              const chunks = micBufferRef.current;
+              micBufferRef.current = [];
+              void transcribeBuf(chunks);
+            } else {
+              micBufferRef.current = [];
+            }
+            micSpeakingRef.current = false;
+            micSilenceCountRef.current = 0;
+          }
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      setMicListening(true);
+    } catch (e) {
+      setLastError(`Mic access: ${String(e)}`);
+    }
+  }, [whisperReady, whisperInfo, transcribeBuffer]);
+
+  const toggleMicListening = useCallback(() => {
+    if (micListening) {
+      stopMicListening();
+    } else {
+      void startMicListening();
+    }
+  }, [micListening, stopMicListening, startMicListening]);
+
+  // Cleanup mic on unmount
+  useEffect(() => () => { stopMicListening(); }, [stopMicListening]);
+
+  // ── Voice stream: raw PCM → brain-rot via gateway ──────────────────────
+  const stopVoiceStreaming = useCallback(() => {
+    voiceProcessorRef.current?.disconnect();
+    voiceProcessorRef.current = null;
+    voiceContextRef.current?.close();
+    voiceContextRef.current = null;
+    voiceStreamRef.current?.getTracks().forEach((t) => t.stop());
+    voiceStreamRef.current = null;
+    setVoiceStreaming(false);
+  }, []);
+
+  const startVoiceStreaming = useCallback(async () => {
+    if (!connected) {
+      setLastError("Connect to gateway telemetry first");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { sampleRate: VOICE_STREAM_SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      voiceStreamRef.current = stream;
+
+      const ctx = new AudioContext({ sampleRate: VOICE_STREAM_SAMPLE_RATE });
+      voiceContextRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      voiceProcessorRef.current = processor;
+
+      processor.onaudioprocess = (e: AudioProcessingEvent) => {
+        const data = e.inputBuffer.getChannelData(0);
+        const pcm16 = new Int16Array(data.length);
+        for (let i = 0; i < data.length; i++) {
+          const s = Math.max(-1, Math.min(1, data[i]));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+        const bytes = new Uint8Array(pcm16.buffer);
+        let bin = "";
+        for (let j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+        const b64 = btoa(bin);
+        const line = JSON.stringify({ op: "audio_chunk", sample_rate: VOICE_STREAM_SAMPLE_RATE, data: b64 });
+        invoke("gateway_send", { line }).catch(() => {});
+      };
+
+      source.connect(processor);
+      processor.connect(ctx.destination);
+      setVoiceStreaming(true);
+    } catch (e) {
+      setLastError(`Voice stream mic: ${String(e)}`);
+    }
+  }, [connected]);
+
+  const toggleVoiceStreaming = useCallback(() => {
+    if (voiceStreaming) {
+      stopVoiceStreaming();
+    } else {
+      void startVoiceStreaming();
+    }
+  }, [voiceStreaming, stopVoiceStreaming, startVoiceStreaming]);
+
+  useEffect(() => () => { stopVoiceStreaming(); }, [stopVoiceStreaming]);
+
+  // Stop voice streaming when gateway disconnects
+  useEffect(() => {
+    if (!connected && voiceStreaming) stopVoiceStreaming();
+  }, [connected, voiceStreaming, stopVoiceStreaming]);
+
   useEffect(() => {
     let cancelled = false;
     let unlistenTelemetry: (() => void) | undefined;
@@ -1357,8 +1777,17 @@ export default function App() {
         ipcHzWindowRef.current += 1;
         setIpcMsgCount((c) => c + 1);
         const { meta, preview } = formatTelemetryLineForDisplay(payload);
-        setIpcMeta(meta);
-        setIpcPreview(preview);
+        pendingPreviewRef.current = { meta, preview };
+        if (previewRafRef.current === null) {
+          previewRafRef.current = requestAnimationFrame(() => {
+            previewRafRef.current = null;
+            const p = pendingPreviewRef.current;
+            if (!p) return;
+            pendingPreviewRef.current = null;
+            setIpcMeta(p.meta);
+            setIpcPreview(p.preview);
+          });
+        }
         try {
           const parsed = JSON.parse(payload) as TelemetryLine;
           if (parsed.channel === "joints" && parsed.msg && typeof parsed.msg === "object") {
@@ -1544,6 +1973,28 @@ export default function App() {
                 : next;
             });
           }
+          if (parsed.channel === "energy_field") {
+            const ef = parsed as unknown as {
+              sectors: number[];
+              arm_energy: number;
+              wheel_energy: number;
+              lidar_min: number[];
+              total: number;
+              level: string;
+              impact_detected: boolean;
+            };
+            const field = {
+              sectors: ef.sectors,
+              arm_energy: ef.arm_energy,
+              wheel_energy: ef.wheel_energy,
+              lidar_min: ef.lidar_min,
+              total: ef.total,
+              level: ef.level,
+              impact_detected: ef.impact_detected,
+            };
+            energyFieldRef.current = field;
+            setEnergyField(field);
+          }
           if (parsed.channel === "transcript" && parsed.msg && typeof parsed.msg === "object") {
             const rawData = String((parsed.msg as Record<string, unknown>).data ?? "").trim();
             // input_manager_node.py serialises transcripts as JSON: {"text":"…","sender":"user",…}
@@ -1589,6 +2040,8 @@ export default function App() {
         setJointHistory([]);
         pendingJointRef.current = null;
         if (jointRafRef.current !== null) { cancelAnimationFrame(jointRafRef.current); jointRafRef.current = null; }
+        pendingPreviewRef.current = null;
+        if (previewRafRef.current !== null) { cancelAnimationFrame(previewRafRef.current); previewRafRef.current = null; }
         clearAllCameras();
         setIpcMeta(null);
         setIpcPreview("—");
@@ -2270,16 +2723,11 @@ export default function App() {
     const onMove = (e: MouseEvent) => {
       const d = draggingRef.current;
       if (d) {
-        if (d.side === "visuals") {
-          const delta = d.startY - e.clientY;
-          setVisualsHeight(Math.max(100, Math.min(600, d.startHeight + delta)));
+        const delta = e.clientX - d.startX;
+        if (d.side === "left") {
+          setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
         } else {
-          const delta = e.clientX - d.startX;
-          if (d.side === "left") {
-            setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
-          } else {
-            setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
-          }
+          setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
         }
       }
     };
@@ -2784,7 +3232,7 @@ export default function App() {
           <pre className="telemetry-preview telemetry-preview--ipc" tabIndex={0}>{ipcPreview}</pre>
           <div className="ipc-audio" aria-live="polite">
             <h4 className="ipc-audio__title">Mic stream (IPC)</h4>
-            <p className="mono ipc-audio__hint">
+            <p className="ipc-audio__hint">
               Raw PCM from <code>robot-gateway</code> when innate-os sends <code>audio_chunk</code> (same feed as{" "}
               <code>brain-rot</code>). Not your laptop microphone.
             </p>
@@ -2898,6 +3346,27 @@ export default function App() {
               {brainTraceLog.length > 0 && (
                 <span className="center-logs__meta">{brainTraceLog.length}</span>
               )}
+            </button>
+            <button
+              type="button"
+              className={`center-logs__tab${logTab === "personality" ? " center-logs__tab--active" : ""}`}
+              onClick={() => {
+                if (logTab === "personality" && logPanelOpen) { setLogPanelOpen(false); return; }
+                setLogTab("personality"); setLogPanelOpen(true);
+              }}
+            >
+              <span className="center-logs__title">Personality</span>
+            </button>
+            <button
+              type="button"
+              className={`center-logs__tab${logTab === "skills" ? " center-logs__tab--active" : ""}`}
+              onClick={() => {
+                if (logTab === "skills" && logPanelOpen) { setLogPanelOpen(false); return; }
+                setLogTab("skills"); setLogPanelOpen(true);
+              }}
+            >
+              <span className="center-logs__title">Skills</span>
+              {SKILLS?.skills && <span className="center-logs__meta">{SKILLS.skills.length}</span>}
             </button>
             <button
               type="button"
@@ -3035,6 +3504,284 @@ export default function App() {
               )}
             </div>
           )}
+
+          {logPanelOpen && logTab === "personality" && (
+            <div className="center-logs__body personality-body">
+              <div className="personality-scroll">
+                {configParseError ? (
+                  <p className="pill pill--error" style={{ margin: "0.75rem" }}>Config parse error: {configParseError}</p>
+                ) : (
+                  <>
+                    {/* ── Identity hero ── */}
+                    {RULES?.personality && CHARACTER?.robot && (
+                      <div className="p-hero">
+                        <div className="p-hero__avatar">
+                          <span className="p-hero__icon">🤖</span>
+                        </div>
+                        <div className="p-hero__info">
+                          <h3 className="p-hero__name">{CHARACTER.robot.name}</h3>
+                          <span className="p-hero__trait">{RULES.personality.core_trait.replace(/_/g, " ")}</span>
+                          <p className="p-hero__desc">{RULES.personality.description}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="p-grid">
+                      {/* ── Principles ── */}
+                      {RULES?.personality?.principles && (
+                        <div className="p-card p-card--principles">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">✦</span> Principles
+                          </h4>
+                          <ul className="p-list p-list--check">
+                            {RULES.personality.principles.map((p, i) => (
+                              <li key={i}>{p}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* ── Avoid ── */}
+                      {RULES?.personality?.avoid && (
+                        <div className="p-card p-card--avoid">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">⊘</span> Avoid
+                          </h4>
+                          <ul className="p-list p-list--cross">
+                            {RULES.personality.avoid.map((a, i) => (
+                              <li key={i}>{a}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* ── Thinking Style ── */}
+                      {RULES?.personality?.thinking_style && (
+                        <div className="p-card p-card--thinking">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">💭</span> Thinking Style
+                          </h4>
+                          <p className="p-card__text">{RULES.personality.thinking_style}</p>
+                        </div>
+                      )}
+
+                      {/* ── Agents ── */}
+                      {CHARACTER?.agents && (
+                        <div className="p-card p-card--wide p-card--agents">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">⚡</span> Multi-Agent Architecture
+                          </h4>
+                          <div className="p-agents">
+                            {Object.entries(CHARACTER.agents).map(([name, agent]) => (
+                              <div key={name} className={`p-agent p-agent--${name}`}>
+                                <div className="p-agent__head">
+                                  <span className="p-agent__name">{name}</span>
+                                  <span className="p-agent__interval">{agent.interval_ms}ms</span>
+                                </div>
+                                <div className="p-agent__cameras">
+                                  {agent.cameras.map(c => (
+                                    <span key={c} className="p-agent__cam">{c}</span>
+                                  ))}
+                                </div>
+                                <p className="p-agent__prompt">
+                                  {agent.system_prompt.slice(0, 180).trim()}…
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* ── Skills ── */}
+                      {SKILLS?.skills && (
+                        <div className="p-card p-card--wide p-card--skills">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">🛠</span> Skills
+                            <span className="p-card__count">{SKILLS.skills.length}</span>
+                          </h4>
+                          <div className="p-skills">
+                            {SKILLS.skills.map(sk => (
+                              <div key={sk.id} className="p-skill">
+                                <div className="p-skill__head">
+                                  <span className={`p-skill__type p-skill__type--${sk.type}`}>{sk.type}</span>
+                                  <span className="p-skill__name">{sk.name}</span>
+                                  {sk.in_training && <span className="p-skill__training">training</span>}
+                                </div>
+                                {sk.guidelines && (
+                                  <p className="p-skill__guide">{sk.guidelines.length > 120 ? sk.guidelines.slice(0, 120) + "…" : sk.guidelines}</p>
+                                )}
+                                {sk.inputs && Object.keys(sk.inputs).length > 0 && (
+                                  <div className="p-skill__inputs">
+                                    {Object.entries(sk.inputs).map(([k, v]) => (
+                                      <span key={k} className="p-skill__input">{k}: <em>{v}</em></span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* ── Energy field reactions ── */}
+                      {RULES?.energy_field && (
+                        <div className="p-card p-card--energy">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">⚡</span> Energy Field
+                          </h4>
+                          <p className="p-card__text p-card__text--sm">{RULES.energy_field.description}</p>
+                          <div className="p-energy-levels">
+                            {Object.entries(RULES.energy_field.reactions).map(([level, r]) => (
+                              <div key={level} className={`p-energy-level p-energy-level--${level}`}>
+                                <span className="p-energy-level__badge">{level}</span>
+                                <span className="p-energy-level__desc">{r.description.length > 80 ? r.description.slice(0, 80) + "…" : r.description}</span>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="p-thresholds">
+                            {Object.entries(RULES.energy_field.thresholds).map(([k, v]) => (
+                              <div key={k} className="p-threshold">
+                                <span className="p-threshold__k">{k.replace(/_/g, " ")}</span>
+                                <span className="p-threshold__v">{v}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* ── Kinematics ── */}
+                      {CHARACTER?.kinematics?.arm && (
+                        <div className="p-card p-card--kin">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">🦾</span> Kinematics
+                          </h4>
+                          <div className="p-joints">
+                            {Object.entries(CHARACTER.kinematics.arm.joints).map(([name, j]) => (
+                              <div key={name} className="p-joint">
+                                <span className="p-joint__name">{name}</span>
+                                <span className="p-joint__axis">{j.axis}</span>
+                                <span className="p-joint__limits">[{j.limits[0]}, {j.limits[1]}]</span>
+                                <span className="p-joint__desc">{j.desc}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {CHARACTER.kinematics.arm.reference_poses && (
+                            <div className="p-poses">
+                              <span className="p-poses__label">Reference Poses</span>
+                              <div className="p-poses__grid">
+                                {Object.entries(CHARACTER.kinematics.arm.reference_poses).map(([name, vals]) => (
+                                  <div key={name} className="p-pose">
+                                    <span className="p-pose__name">{name}</span>
+                                    <span className="p-pose__vals">[{vals.map(v => v.toFixed(2)).join(", ")}]</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* ── Memory ── */}
+                      {MEMORY?.entries && MEMORY.entries.length > 0 && (
+                        <div className="p-card p-card--memory">
+                          <h4 className="p-card__title">
+                            <span className="p-card__icon">🧠</span> Memory
+                            <span className="p-card__count">{MEMORY.entries.length}</span>
+                          </h4>
+                          <div className="p-memory-list">
+                            {MEMORY.entries.map((m, i) => (
+                              <div key={i} className={`p-memory p-memory--${m.category}`}>
+                                <div className="p-memory__head">
+                                  <span className={`p-memory__cat p-memory__cat--${m.category}`}>{m.category}</span>
+                                  <span className="p-memory__ts">{m.timestamp}</span>
+                                </div>
+                                <p className="p-memory__text">{m.text}</p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {logPanelOpen && logTab === "skills" && (
+            <div className="center-logs__body personality-body">
+              <div className="personality-scroll">
+                {configParseError ? (
+                  <p className="pill pill--error" style={{ margin: "0.75rem" }}>Config parse error: {configParseError}</p>
+                ) : SKILLS?.skills ? (
+                  <>
+                    {/* ── Skills header ── */}
+                    <div className="sk-header">
+                      <div className="sk-header__info">
+                        <h3 className="sk-header__title">Skills Catalog</h3>
+                        <p className="sk-header__sub">
+                          {SKILLS.skills.length} skills &middot;&nbsp;
+                          {SKILLS.skills.filter(s => s.type === "code").length} code &middot;&nbsp;
+                          {SKILLS.skills.filter(s => s.type === "replay").length} replay &middot;&nbsp;
+                          {SKILLS.skills.filter(s => s.type === "learned").length} learned
+                        </p>
+                      </div>
+                      <div className="sk-header__legend">
+                        <span className="sk-legend sk-legend--code">code</span>
+                        <span className="sk-legend sk-legend--replay">replay</span>
+                        <span className="sk-legend sk-legend--learned">learned</span>
+                      </div>
+                    </div>
+
+                    {/* ── Skills grid ── */}
+                    <div className="sk-grid">
+                      {SKILLS.skills.map(sk => {
+                        const inputEntries = sk.inputs ? Object.entries(sk.inputs) : [];
+                        return (
+                          <div key={sk.id} className={`sk-card sk-card--${sk.type}`}>
+                            <div className="sk-card__top">
+                              <span className={`sk-card__type sk-card__type--${sk.type}`}>{sk.type}</span>
+                              {sk.in_training && <span className="sk-card__badge">training</span>}
+                              {sk.directory && <span className="sk-card__badge sk-card__badge--dir">on-device</span>}
+                            </div>
+                            <div className="sk-card__body">
+                              <span className="sk-card__name">{sk.name}</span>
+                              <span className="sk-card__id">{sk.id}</span>
+                            </div>
+                            {sk.guidelines && (
+                              <p className="sk-card__guide">{sk.guidelines}</p>
+                            )}
+                            {inputEntries.length > 0 && (
+                              <div className="sk-card__inputs">
+                                <span className="sk-card__inputs-label">inputs</span>
+                                <div className="sk-card__inputs-list">
+                                  {inputEntries.map(([k, v]) => (
+                                    <span key={k} className="sk-card__input">
+                                      <span className="sk-card__input-k">{k}</span>
+                                      <span className="sk-card__input-v">{v}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            {inputEntries.length === 0 && (
+                              <div className="sk-card__inputs">
+                                <span className="sk-card__no-inputs">no parameters</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <p style={{ color: "var(--text-dim)", fontSize: "0.75rem", padding: "0.75rem" }}>
+                    No skills data found in config/skills.yaml
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </div>
         <div className="center-3d">
           <div className="center-3d__bar">
@@ -3108,211 +3855,252 @@ export default function App() {
               </button>
             </div>
 
-            {/* ── Speech Transcript overlay (below AI Timeline, top-left) ── */}
-            <div className={`agent-timeline-overlay agent-timeline-overlay--transcript ${transcriptOpen ? "agent-timeline-overlay--open" : ""}`}
-                 style={{ top: "auto", marginTop: "0.35rem" }}>
-              <button
-                type="button"
-                className="agent-timeline-overlay__toggle"
-                onClick={() => setTranscriptOpen((o) => !o)}
-                aria-expanded={transcriptOpen}
-              >
-                <span className="agent-timeline-overlay__title">🎤 Speech</span>
-                {transcriptLog.length > 0 && (
-                  <span className="agent-timeline-overlay__count">{transcriptLog.length}</span>
-                )}
-                <span className="agent-timeline-overlay__chevron">{transcriptOpen ? "▲" : "▼"}</span>
-              </button>
-              {transcriptOpen && (
-                <div className="agent-timeline-overlay__body">
-                  {transcriptLog.length === 0 ? (
-                    <p className="brain-trace__empty" style={{ padding: "0.4rem 0.55rem" }}>
-                      {connected ? "No transcripts yet — speak to the robot." : "Connect to telemetry to monitor."}
-                    </p>
-                  ) : (
-                    <>
-                      <div className="brain-trace__scroll agent-timeline-overlay__scroll">
-                        {transcriptLog
-                          .slice()
-                          .reverse()
-                          .map((e, i) => (
-                            <div key={transcriptLog.length - i} className="brain-trace__row brain-trace__row--done">
-                              <span className="brain-trace__agent" data-agent="user">user</span>
-                              <span className="brain-trace__event" style={{ flex: 1 }}>{e.text}</span>
-                              <span className="brain-trace__elapsed">
-                                {new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-                              </span>
-                            </div>
-                          ))}
-                      </div>
-                      <div className="agent-timeline-overlay__actions">
-                        <button type="button" className="agent-timeline-overlay__clear" onClick={() => setTranscriptLog([])}>
-                          Clear
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* ── Joint state overlay (bottom-left) ── */}
-            <div className={`joint-overlay ${jointOverlayOpen ? "joint-overlay--open" : ""}`}>
-              <button
-                type="button"
-                className="joint-overlay__toggle"
-                onClick={() => setJointOverlayOpen((o) => !o)}
-                aria-expanded={jointOverlayOpen}
-              >
-                <span className="joint-overlay__title">Joints</span>
-                {jointLive && jointLive.position.length > 0 ? (
-                  <span className="joint-overlay__count">{jointLive.position.length}</span>
-                ) : (
-                  <span className="joint-overlay__count joint-overlay__count--none">—</span>
-                )}
-                <span className="joint-overlay__chevron">{jointOverlayOpen ? "▼" : "▲"}</span>
-              </button>
-              {jointOverlayOpen && (
-                <div className="joint-overlay__body">
-                  <table className="joint-overlay__table">
-                    <colgroup>
-                      <col className="joint-overlay__col--name" />
-                      <col className="joint-overlay__col--num" />
-                      <col className="joint-overlay__col--num" />
-                      <col className="joint-overlay__col--num" />
-                    </colgroup>
-                    <thead>
-                      <tr>
-                        <th className="joint-overlay__th joint-overlay__th--name">Joint</th>
-                        <th className="joint-overlay__th joint-overlay__th--num">Pos</th>
-                        <th className="joint-overlay__th joint-overlay__th--num">Vel</th>
-                        <th className="joint-overlay__th joint-overlay__th--num">Eff</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {jointLive && jointLive.position.length > 0 ? (
-                        jointLive.position.map((p, i) => (
-                          <tr key={i}>
-                            <td className="joint-overlay__name">{jointLive.names[i] ?? `j${i}`}</td>
-                            <td className="joint-overlay__val">{p.toFixed(3)}</td>
-                            <td className="joint-overlay__vel">
-                              {jointLive.velocity[i] !== undefined && jointLive.velocity[i] !== 0
-                                ? jointLive.velocity[i]!.toFixed(3)
-                                : <span className="joint-overlay__dim">—</span>}
-                            </td>
-                            <td className="joint-overlay__eff">
-                              {jointLive.effort[i] !== undefined && jointLive.effort[i] !== 0
-                                ? jointLive.effort[i]!.toFixed(2)
-                                : <span className="joint-overlay__dim">—</span>}
-                            </td>
-                          </tr>
-                        ))
-                      ) : (
-                        <tr>
-                          <td colSpan={4} className="joint-overlay__empty-cell">No arm data</td>
-                        </tr>
-                      )}
-                      <tr className="joint-overlay__neck-row">
-                        <td className="joint-overlay__name">neck</td>
-                        <td className="joint-overlay__val">
-                          {neckAngleDeg}<span className="joint-overlay__unit">°</span>
-                        </td>
-                        <td className="joint-overlay__vel"><span className="joint-overlay__dim">—</span></td>
-                        <td className="joint-overlay__eff"><span className="joint-overlay__dim">—</span></td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Cameras + Map vertical resize handle */}
-        <div
-          className="resize-handle-h"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            draggingRef.current = { side: "visuals", startY: e.clientY, startHeight: visualsHeight };
-          }}
-          title="Drag to resize cameras & map"
-        />
-
-        {/* Cameras + Map row */}
-        <div className="center-visuals" style={{ height: visualsHeight }}>
-          <div className="center-visuals__cameras">
-            <div className="center-visuals__bar">
-              <span className="stage-label">Cameras</span>
-              <span className="stage-hint mono">Hz = arrival rate</span>
-            </div>
-            <div className="camera-grid camera-grid--center">
-              {Object.keys(cameraFeeds).length === 0 ? (
-                <div className="camera camera--empty"><span className="placeholder">No frames yet</span></div>
-              ) : (
-                Object.entries(cameraFeeds).map(([topic, src]) => (
-                  <div key={topic} className="camera-card">
-                    <div className="camera-card__meta mono">
-                      <span className="camera-card__topic" title={topic}>{topic}</span>
-                      <span className="camera-card__hz">
-                        {cameraHz[topic] != null && cameraHz[topic]! > 0
-                          ? ` ~${cameraHz[topic]!.toFixed(1)} Hz`
-                          : " … Hz"}
-                      </span>
-                    </div>
-                    <div className="camera">
-                      {src ? <img src={src} alt={topic} /> : <span className="placeholder">decode error</span>}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-          <div className="center-visuals__map">
-            <div className="center-visuals__bar">
-              <span className="stage-label">Map</span>
-              <span className="stage-hint mono">
-                {mapStatus}
-                {robotPoseDisplay && (
-                  <span className="map-pose-badge" title="/amcl_pose">
-                    {" · "}{robotPoseDisplay}
-                  </span>
-                )}
-                {navTargetDisplay && (
-                  <span className="map-nav-badge" title="Drive target">
-                    {" · "}{navTargetDisplay}
-                  </span>
-                )}
-              </span>
-              <span className="map-bar-actions">
-                {navTargetDisplay && (
+            {/* ── Speech widget (top-left) ── */}
+            <Widget
+              title="🎤 Speech"
+              titleExtra={
+                <>
+                  {transcriptLog.length > 0 && <span className="widget__badge">{transcriptLog.length}</span>}
                   <button
                     type="button"
-                    className="map-cancel-btn"
-                    onClick={handleCancelDrive}
-                    title="Cancel navigation and stop robot"
+                    className={`voice-stream-btn${voiceStreaming ? " voice-stream-btn--active" : ""}`}
+                    onClick={toggleVoiceStreaming}
+                    title={voiceStreaming ? "Stop voice stream to brain-rot" : "Stream mic audio to brain-rot (Gemini voice)"}
+                    disabled={!connected}
                   >
-                    ✕ Cancel
+                    {voiceStreaming ? "⏹" : "🗣"}
                   </button>
+                  <button
+                    type="button"
+                    className={`mac-mic-btn${micListening ? " mac-mic-btn--active" : ""}${micTranscribing ? " mac-mic-btn--busy" : ""}`}
+                    onClick={toggleMicListening}
+                    title={whisperReady === false ? `Whisper not available: ${whisperInfo}` : micListening ? "Stop Mac mic listening" : "Start Mac mic (local Whisper STT)"}
+                    disabled={whisperReady === false}
+                  >
+                    {micTranscribing ? "..." : micListening ? "⏹" : "🎙"}
+                  </button>
+                </>
+              }
+              posClass="widget--pos-speech"
+              defaultW={320}
+              defaultH={260}
+              defaultOpen={false}
+            >
+              {voiceStreaming && (
+                <div className="voice-stream-status">
+                  <span className="voice-stream-status__dot" />
+                  Voice streaming to brain-rot (24 kHz PCM)
+                </div>
+              )}
+              {micListening && (
+                <div className="mac-mic-status">
+                  <span className="mac-mic-status__dot" />
+                  Whisper STT (Mac mic){micTranscribing ? " — transcribing…" : ""}
+                </div>
+              )}
+              {transcriptLog.length === 0 && !micListening && !voiceStreaming ? (
+                <p className="brain-trace__empty" style={{ padding: "0.4rem 0.55rem" }}>
+                  {connected
+                    ? "Click 🗣 to stream voice to brain-rot, or 🎙 for Whisper STT."
+                    : "Connect to telemetry to monitor."}
+                </p>
+              ) : (
+                <>
+                  <div className="brain-trace__scroll" style={{ flex: 1, overflow: "auto" }}>
+                    {transcriptLog.slice().reverse().map((e, i) => (
+                      <div key={transcriptLog.length - i} className="brain-trace__row brain-trace__row--done">
+                        <span className="brain-trace__agent" data-agent={e.text.startsWith("[mac]") ? "mac" : "user"}>
+                          {e.text.startsWith("[mac]") ? "mac" : "user"}
+                        </span>
+                        <span className="brain-trace__event" style={{ flex: 1 }}>
+                          {e.text.startsWith("[mac] ") ? e.text.slice(6) : e.text}
+                        </span>
+                        <span className="brain-trace__elapsed">
+                          {new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="agent-timeline-overlay__actions">
+                    <button type="button" className="agent-timeline-overlay__clear" onClick={() => setTranscriptLog([])}>Clear</button>
+                  </div>
+                </>
+              )}
+            </Widget>
+
+            {/* ── Energy Field widget (right side) ── */}
+            {energyField && (
+              <Widget
+                title="Energy Field"
+                titleExtra={<span className={`energy-field__level energy-field__level--${energyField.level}`}>{energyField.level}</span>}
+                posClass="widget--pos-energy"
+                defaultW={200}
+                defaultH={270}
+                minW={150}
+                minH={100}
+              >
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "0.3rem" }}>
+                  <svg className="energy-field__radar" viewBox="-120 -120 240 240" width="160" height="160">
+                    <circle cx="0" cy="0" r="100" fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="1" />
+                    <circle cx="0" cy="0" r="66" fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="0.5" />
+                    <circle cx="0" cy="0" r="33" fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="0.5" />
+                    <text x="0" y="-106" textAnchor="middle" fill="rgba(255,255,255,0.35)" fontSize="8">F</text>
+                    <text x="106" y="4" textAnchor="middle" fill="rgba(255,255,255,0.35)" fontSize="8">R</text>
+                    <text x="0" y="112" textAnchor="middle" fill="rgba(255,255,255,0.35)" fontSize="8">B</text>
+                    <text x="-106" y="4" textAnchor="middle" fill="rgba(255,255,255,0.35)" fontSize="8">L</text>
+                    {energyField.sectors.map((intensity, i) => {
+                      const angle = (i * 45 - 90) * (Math.PI / 180);
+                      const r = 20 + intensity * 80;
+                      const a1 = angle - (22.5 * Math.PI) / 180;
+                      const a2 = angle + (22.5 * Math.PI) / 180;
+                      return (
+                        <path
+                          key={i}
+                          d={`M0,0 L${(Math.cos(a1)*r).toFixed(1)},${(Math.sin(a1)*r).toFixed(1)} A${r.toFixed(1)},${r.toFixed(1)} 0 0,1 ${(Math.cos(a2)*r).toFixed(1)},${(Math.sin(a2)*r).toFixed(1)} Z`}
+                          fill={intensity > 0.85 ? "rgba(255,60,60,0.7)" : intensity > 0.55 ? "rgba(255,160,30,0.6)" : intensity > 0.25 ? "rgba(255,220,50,0.5)" : "rgba(80,220,120,0.35)"}
+                          stroke="rgba(255,255,255,0.15)" strokeWidth="0.5"
+                        />
+                      );
+                    })}
+                    <circle cx="0" cy="0" r="4" fill="rgba(255,255,255,0.8)" />
+                    <line x1="0" y1="0" x2="0" y2="-16" stroke="rgba(255,255,255,0.6)" strokeWidth="1.5" />
+                    {energyField.impact_detected && (
+                      <circle cx="0" cy="0" r="100" fill="none" stroke="rgba(255,60,60,0.8)" strokeWidth="3" className="energy-field__impact-ring" />
+                    )}
+                  </svg>
+                  <div className="energy-field__stats">
+                    <span className="energy-field__stat"><span className="energy-field__stat-k">arm</span><span className="energy-field__stat-v">{(energyField.arm_energy * 100).toFixed(0)}%</span></span>
+                    <span className="energy-field__stat"><span className="energy-field__stat-k">whl</span><span className="energy-field__stat-v">{(energyField.wheel_energy * 100).toFixed(0)}%</span></span>
+                    <span className="energy-field__stat"><span className="energy-field__stat-k">tot</span><span className="energy-field__stat-v">{(energyField.total * 100).toFixed(0)}%</span></span>
+                  </div>
+                </div>
+              </Widget>
+            )}
+
+            {/* ── Joints widget (bottom-left, above cameras) ── */}
+            <Widget
+              title="Joints"
+              titleExtra={
+                jointLive && jointLive.position.length > 0
+                  ? <span className="widget__badge">{jointLive.position.length}</span>
+                  : <span className="widget__badge widget__badge--none">—</span>
+              }
+              posClass="widget--pos-joints"
+              defaultW={240}
+              defaultH={260}
+              minW={180}
+              minH={80}
+            >
+              <div style={{ padding: "0.3rem 0.4rem" }}>
+                <table className="joint-overlay__table">
+                  <colgroup>
+                    <col className="joint-overlay__col--name" />
+                    <col className="joint-overlay__col--num" />
+                    <col className="joint-overlay__col--num" />
+                    <col className="joint-overlay__col--num" />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th className="joint-overlay__th joint-overlay__th--name">Joint</th>
+                      <th className="joint-overlay__th joint-overlay__th--num">Pos</th>
+                      <th className="joint-overlay__th joint-overlay__th--num">Vel</th>
+                      <th className="joint-overlay__th joint-overlay__th--num">Eff</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {jointLive && jointLive.position.length > 0 ? (
+                      jointLive.position.map((p, i) => (
+                        <tr key={i}>
+                          <td className="joint-overlay__name">{jointLive.names[i] ?? `j${i}`}</td>
+                          <td className="joint-overlay__val">{p.toFixed(3)}</td>
+                          <td className="joint-overlay__vel">
+                            {jointLive.velocity[i] !== undefined && jointLive.velocity[i] !== 0
+                              ? jointLive.velocity[i]!.toFixed(3)
+                              : <span className="joint-overlay__dim">—</span>}
+                          </td>
+                          <td className="joint-overlay__eff">
+                            {jointLive.effort[i] !== undefined && jointLive.effort[i] !== 0
+                              ? jointLive.effort[i]!.toFixed(2)
+                              : <span className="joint-overlay__dim">—</span>}
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr><td colSpan={4} className="joint-overlay__empty-cell">No arm data</td></tr>
+                    )}
+                    <tr className="joint-overlay__neck-row">
+                      <td className="joint-overlay__name">neck</td>
+                      <td className="joint-overlay__val">{neckAngleDeg}<span className="joint-overlay__unit">°</span></td>
+                      <td className="joint-overlay__vel"><span className="joint-overlay__dim">—</span></td>
+                      <td className="joint-overlay__eff"><span className="joint-overlay__dim">—</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </Widget>
+
+            {/* ── Cameras widget (bottom-left) ── */}
+            <Widget
+              title="Cameras"
+              titleExtra={<span className="widget__hint mono">Hz = arrival rate</span>}
+              posClass="widget--pos-cameras"
+              defaultW={420}
+              defaultH={220}
+              minW={200}
+              minH={80}
+            >
+              <div className="camera-grid camera-grid--overlay">
+                {Object.keys(cameraFeeds).length === 0 ? (
+                  <div className="camera camera--empty"><span className="placeholder">No frames yet</span></div>
+                ) : (
+                  Object.entries(cameraFeeds).map(([topic, src]) => (
+                    <div key={topic} className="camera-card">
+                      <div className="camera-card__meta mono">
+                        <span className="camera-card__topic" title={topic}>{topic}</span>
+                        <span className="camera-card__hz">
+                          {cameraHz[topic] != null && cameraHz[topic]! > 0
+                            ? ` ~${cameraHz[topic]!.toFixed(1)} Hz` : " … Hz"}
+                        </span>
+                      </div>
+                      <div className="camera">
+                        {src ? <img src={src} alt={topic} /> : <span className="placeholder">decode error</span>}
+                      </div>
+                    </div>
+                  ))
                 )}
-                <button
-                  type="button"
-                  className="map-kidnap-btn"
-                  onClick={handleLidarMapReset}
-                  disabled={!connected}
-                  title="After kidnap: stop the base, cancel nav, and ask robot-gateway to reset the LiDAR map (slam_toolbox clear_changes by default)"
-                >
-                  Reset LiDAR map
-                </button>
-              </span>
-            </div>
-            <div className="map-wrap">
-              <canvas
-                ref={mapCanvasRef}
-                onClick={handleMapClick}
-                className="map-canvas--interactive"
-                title="Click to set drive target"
-              />
-            </div>
+              </div>
+            </Widget>
+
+            {/* ── Map widget (bottom-right) ── */}
+            <Widget
+              title="Map"
+              titleExtra={
+                <span className="widget__hint mono">
+                  {mapStatus}
+                  {robotPoseDisplay && <span className="map-pose-badge" title="/amcl_pose">{" · "}{robotPoseDisplay}</span>}
+                </span>
+              }
+              posClass="widget--pos-map"
+              defaultW={340}
+              defaultH={260}
+              minW={180}
+              minH={80}
+            >
+              <div className="widget__map-content">
+                <div className="viewer-overlay__map-bar">
+                  {navTargetDisplay && <span className="map-nav-badge" title="Drive target">{navTargetDisplay}</span>}
+                  <span className="viewer-overlay__map-actions">
+                    {navTargetDisplay && (
+                      <button type="button" className="map-cancel-btn" onClick={handleCancelDrive} title="Cancel navigation">✕ Cancel</button>
+                    )}
+                    <button type="button" className="map-kidnap-btn" onClick={handleLidarMapReset} disabled={!connected} title="Reset LiDAR map">Reset map</button>
+                  </span>
+                </div>
+                <div className="map-wrap">
+                  <canvas ref={mapCanvasRef} onClick={handleMapClick} className="map-canvas--interactive" title="Click to set drive target" />
+                </div>
+              </div>
+            </Widget>
           </div>
         </div>
 
@@ -3619,6 +4407,67 @@ export default function App() {
             Sync from live
           </button>
         </div>
+
+        {/* ── Arm emotion poses (compact) ── */}
+        <div className="joint-ctrl__emotions joint-ctrl__emotions--poses">
+          <span className="joint-ctrl__emotions-label">Poses</span>
+          {emotionsYamlError && (
+            <span className="emotions-ctrl__warn" style={{ flex: "1 1 100%" }}>
+              Failed to load emotions: {emotionsYamlError}
+            </span>
+          )}
+          {poseEmotions.map((e) => (
+            <button
+              key={e.name}
+              type="button"
+              className={`secondary${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
+              disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
+              title={e.description ?? e.label}
+              onClick={() => void playEmotionPose(e.name)}
+            >
+              {armBusy && activeEmotion === e.name ? "…" : (
+                <>
+                  {e.icon != null && e.icon !== "" ? (
+                    <span className="emotion-btn__icon" style={{ marginRight: "0.25rem" }}>{e.icon}</span>
+                  ) : null}
+                  <span>{e.label}</span>
+                </>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {/* ── Arm emotion animations (compact) ── */}
+        <div className="joint-ctrl__emotions joint-ctrl__emotions--anims">
+          <span className="joint-ctrl__emotions-label">Animations</span>
+          {animationEmotions.map((e) => (
+            <button
+              key={e.name}
+              type="button"
+              className={`secondary${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
+              disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
+              title={e.description ?? e.label}
+              onClick={() => void playEmotionAnimation(e.name)}
+            >
+              {armBusy && activeEmotion === e.name ? "…" : (
+                <>
+                  {e.icon != null && e.icon !== "" ? (
+                    <span className="emotion-btn__icon" style={{ marginRight: "0.25rem" }}>{e.icon}</span>
+                  ) : null}
+                  <span>{e.label}</span>
+                </>
+              )}
+            </button>
+          ))}
+        </div>
+        {armBusy && (
+          <p className="emotions-ctrl__status">
+            <span className="emotions-ctrl__spinner" /> Playing…
+          </p>
+        )}
+        {!selfActiveArm && connected && (
+          <p className="emotions-ctrl__warn" style={{ marginTop: "0.4rem", fontSize: "0.7rem" }}>Enable IPC arm to use emotions.</p>
+        )}
         </div>{/* end joint-ctrl side-section */}
 
         {/* ── Neck (head tilt) controller ── */}
@@ -3698,65 +4547,7 @@ export default function App() {
           </div>
         </div>{/* end neck-ctrl side-section */}
 
-        {/* ── Emotion arm actions ── */}
-        <div className="side-section emotions-ctrl">
-          <h2 className="emotions-ctrl__title">Arm Emotions</h2>
-          <p className="emotions-ctrl__lede">
-            Loaded from <code>config/emotions.yaml</code>. Poses interpolate smoothly; animations follow
-            YAML keyframes (arm, neck, <code>cmd_vel</code>). Requires <strong>IPC arm On</strong> and a live
-            connection.
-          </p>
-          {emotionsYamlError && (
-            <p className="emotions-ctrl__warn" style={{ marginBottom: "0.5rem" }}>
-              Failed to load emotions: {emotionsYamlError}
-            </p>
-          )}
-
-          {/* Static emotion poses */}
-          <div className="emotions-ctrl__label">Poses</div>
-          <div className="emotions-ctrl__grid">
-            {poseEmotions.map((e) => (
-              <button
-                key={e.name}
-                type="button"
-                className={`emotion-btn${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
-                disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
-                title={e.description ?? e.label}
-                onClick={() => void playEmotionPose(e.name)}
-              >
-                <span className="emotion-btn__icon">{e.icon ?? "•"}</span>
-                <span className="emotion-btn__label">{e.label}</span>
-              </button>
-            ))}
-          </div>
-
-          {/* Animated actions */}
-          <div className="emotions-ctrl__label" style={{ marginTop: "0.75rem" }}>Animations</div>
-          <div className="emotions-ctrl__grid emotions-ctrl__grid--anim">
-            {animationEmotions.map((e) => (
-              <button
-                key={e.name}
-                type="button"
-                className={`emotion-btn emotion-btn--anim${activeEmotion === e.name && armBusy ? " emotion-btn--active" : ""}`}
-                disabled={!connected || !selfActiveArm || armBusy || !!emotionsYamlError}
-                title={e.description ?? e.label}
-                onClick={() => void playEmotionAnimation(e.name)}
-              >
-                <span className="emotion-btn__icon">{e.icon ?? "•"}</span>
-                <span className="emotion-btn__label">{e.label}</span>
-              </button>
-            ))}
-          </div>
-
-          {armBusy && (
-            <p className="emotions-ctrl__status">
-              <span className="emotions-ctrl__spinner" /> Playing…
-            </p>
-          )}
-          {!selfActiveArm && connected && (
-            <p className="emotions-ctrl__warn">Enable IPC arm to use emotions.</p>
-          )}
-        </div>{/* end emotions-ctrl side-section */}
+        {/* arm emotions moved into joint-ctrl above */}
 
         <div className="side-section">
           <h3 className="side-section__title">Arm utils (skills IPC)</h3>
@@ -3829,7 +4620,7 @@ export default function App() {
           style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
         >
           Separate from robot-gateway. Run <code>brain-rot</code> with{" "}
-          <code>BRAIN_ROT_CONTROL_BIND</code> (default <code>127.0.0.1:9844</code>). One JSON line in, one line
+          <code>BRAIN_ROT_CONTROL_BIND</code> (default <code>/tmp/br-control.sock</code>). One JSON line in, one line
           out: <code>ping</code>, <code>get_status</code>, <code>set_paused</code> (pauses Gemini + IPC
           dispatch).
         </p>
@@ -3840,7 +4631,7 @@ export default function App() {
               type="text"
               value={brainRotAddr}
               onChange={(e) => setBrainRotAddr(e.target.value)}
-              placeholder="127.0.0.1:9844"
+              placeholder="/tmp/br-control.sock"
             />
           </label>
           <button type="button" onClick={() => void brainRotControl({ op: "ping" })}>
@@ -4224,6 +5015,34 @@ export default function App() {
               </tbody>
             </table>
           )}
+        </div>
+
+        <h3 className="skills-subh">Quick launch</h3>
+        <div className="skills-palette">
+          {PALETTE_GROUPS.map((group) => {
+            const items = SKILLS_PALETTE.filter(group.filter);
+            if (items.length === 0) return null;
+            return (
+              <div key={group.label} className="skills-palette-group">
+                <span className="skills-palette-group__label">{group.label}</span>
+                <div className="skills-palette-group__btns">
+                  {items.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`skills-palette-btn skill-type--${s.type}`}
+                      disabled={skillsBusy}
+                      title={`${s.id}\n${s.guidelines ?? ""}`}
+                      onClick={() => applySkillToRunner(s)}
+                    >
+                      {s.name.replace(/_/g, " ")}
+                      {s.in_training ? <span className="skill-badge">train</span> : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <h3 className="skills-subh">ROS graph (rosapi)</h3>

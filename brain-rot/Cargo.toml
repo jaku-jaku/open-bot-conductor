@@ -7,6 +7,7 @@ description = "Robot-gateway IPC camera → Gemini → brain_tts (TTS topic)"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
