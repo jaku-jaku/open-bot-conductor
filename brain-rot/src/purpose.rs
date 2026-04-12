@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn repo_purpose_yaml_parses() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/purpose.yaml");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/default/purpose.yaml");
         let pf: PurposeFile = load(&p).expect("parse purpose.yaml");
         assert!(!pf.mission.statement.is_empty());
     }

@@ -23,12 +23,13 @@ import { playNeckMotionPreset } from "./neckMotionPlayback";
 import { parseAudioTelemetryLine, pcm16MonoRms } from "./audioTelemetry";
 import { IpcAudioSpeaker } from "./ipcAudioSpeaker";
 import {
-  CHARACTER,
-  RULES,
   SKILLS,
-  PURPOSE,
-  MEMORY,
   configParseError,
+  DEFAULT_PROFILE,
+  listCharacterProfiles,
+  loadCharacterProfile,
+  profileConfigDir,
+  type CharacterProfile,
 } from "./personalityConfig";
 
 type TelemetryLine = {
@@ -1025,8 +1026,14 @@ export default function App() {
   /** When true, gateway does not bind planner TCP so standalone robot-planner can use the same address. */
   const [rgGatewayNoPlanner, setRgGatewayNoPlanner] = useState(readStoredGatewayNoPlanner);
   const [brIpc, setBrIpc] = useState("/tmp/rg-telemetry.sock");
-  const [brCharacter, setBrCharacter] = useState("config/character.yaml");
+  const [brCharacter, setBrCharacter] = useState("config/default/character.yaml");
   const [brSecrets, setBrSecrets] = useState("secret.env");
+
+  // Character profile selection
+  const [availableProfiles, setAvailableProfiles] = useState<string[]>(["default"]);
+  const [selectedProfile, setSelectedProfile] = useState("default");
+  const [activeProfile, setActiveProfile] = useState<CharacterProfile>(DEFAULT_PROFILE);
+  const [profileLoading, setProfileLoading] = useState(false);
   const [serviceLogs, setServiceLogs] = useState<
     { id: number; service: string; stream: string; text: string }[]
   >([]);
@@ -1181,6 +1188,38 @@ export default function App() {
       setLeftSvcDetailsOpen((s) => ({ ...s, brain: true }));
     }
   }, [brRunning]);
+
+  // Discover available character profiles on mount
+  useEffect(() => {
+    listCharacterProfiles()
+      .then((profiles) => {
+        setAvailableProfiles(profiles.length > 0 ? profiles : ["default"]);
+      })
+      .catch(() => setAvailableProfiles(["default"]));
+  }, []);
+
+  // Load character profile when selection changes
+  useEffect(() => {
+    let cancelled = false;
+    setProfileLoading(true);
+    loadCharacterProfile(selectedProfile)
+      .then((profile) => {
+        if (cancelled) return;
+        setActiveProfile(profile);
+        const dir = profileConfigDir(selectedProfile);
+        setBrCharacter(`${dir}/character.yaml`);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        console.warn(`Failed to load profile "${selectedProfile}":`, e);
+        setActiveProfile(DEFAULT_PROFILE);
+        setBrCharacter("config/default/character.yaml");
+      })
+      .finally(() => {
+        if (!cancelled) setProfileLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [selectedProfile]);
 
   useEffect(() => {
     if (!connected) {
@@ -2723,10 +2762,13 @@ export default function App() {
   const startBrainRot = useCallback(async () => {
     setLastError(null);
     setServicesBusy(true);
+    const dir = profileConfigDir(selectedProfile);
     try {
       await invoke("brain_rot_start", {
         ipc: brIpc.trim() || null,
         character: brCharacter.trim() || null,
+        memory: `${dir}/memory.yaml`,
+        purpose: `${dir}/purpose.yaml`,
         secretsFile: brSecrets.trim() || null,
       });
       await pollServiceProcesses();
@@ -2735,7 +2777,7 @@ export default function App() {
     } finally {
       setServicesBusy(false);
     }
-  }, [brIpc, brCharacter, brSecrets, pollServiceProcesses]);
+  }, [brIpc, brCharacter, brSecrets, selectedProfile, pollServiceProcesses]);
 
   const stopBrainRot = useCallback(async () => {
     setLastError(null);
@@ -3222,6 +3264,19 @@ export default function App() {
               />
             </label>
             <label className="cc-field">
+              <span>Character Profile</span>
+              <select
+                value={selectedProfile}
+                onChange={(e) => setSelectedProfile(e.target.value)}
+                disabled={servicesBusy || brRunning}
+                style={{ padding: "0.35rem 0.5rem", borderRadius: 6 }}
+              >
+                {availableProfiles.map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
+            </label>
+            <label className="cc-field">
               <span>Character YAML</span>
               <input
                 type="text"
@@ -3449,6 +3504,9 @@ export default function App() {
               }}
             >
               <span className="center-logs__title">Personality</span>
+              {selectedProfile !== "default" && (
+                <span className="center-logs__meta">{selectedProfile}</span>
+              )}
             </button>
             <button
               type="button"
@@ -3470,8 +3528,8 @@ export default function App() {
               }}
             >
               <span className="center-logs__title">Purpose</span>
-              {PURPOSE?.priorities && (
-                <span className="center-logs__meta">{PURPOSE.priorities.length}</span>
+              {activeProfile.purpose?.priorities && (
+                <span className="center-logs__meta">{activeProfile.purpose.priorities.length}</span>
               )}
             </button>
             <button
@@ -3614,33 +3672,59 @@ export default function App() {
           {logPanelOpen && logTab === "personality" && (
             <div className="center-logs__body personality-body">
               <div className="personality-scroll">
+                {/* ── Profile selector ── */}
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", padding: "0.5rem 0.75rem", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
+                  <span style={{ fontSize: "0.75rem", opacity: 0.6 }}>Character:</span>
+                  <select
+                    value={selectedProfile}
+                    onChange={(e) => setSelectedProfile(e.target.value)}
+                    style={{ padding: "0.25rem 0.5rem", borderRadius: 6, fontSize: "0.8rem", background: "rgba(255,255,255,0.06)", color: "inherit", border: "1px solid rgba(255,255,255,0.12)" }}
+                  >
+                    {availableProfiles.map((p) => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                  {profileLoading && <span style={{ fontSize: "0.7rem", opacity: 0.5 }}>loading...</span>}
+                  <button
+                    type="button"
+                    className="secondary"
+                    style={{ marginLeft: "auto", fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
+                    onClick={() => {
+                      listCharacterProfiles()
+                        .then((profiles) => setAvailableProfiles(profiles.length > 0 ? profiles : ["default"]))
+                        .catch(() => {});
+                    }}
+                  >
+                    Refresh
+                  </button>
+                </div>
                 {configParseError ? (
                   <p className="pill pill--error" style={{ margin: "0.75rem" }}>Config parse error: {configParseError}</p>
                 ) : (
                   <>
                     {/* ── Identity hero ── */}
-                    {RULES?.personality && CHARACTER?.robot && (
+                    {activeProfile.rules?.personality && activeProfile.character?.robot && (
                       <div className="p-hero">
                         <div className="p-hero__avatar">
                           <span className="p-hero__icon">🤖</span>
                         </div>
                         <div className="p-hero__info">
-                          <h3 className="p-hero__name">{CHARACTER.robot.name}</h3>
-                          <span className="p-hero__trait">{RULES.personality.core_trait.replace(/_/g, " ")}</span>
-                          <p className="p-hero__desc">{RULES.personality.description}</p>
+                          <h3 className="p-hero__name">{activeProfile.character.robot.name}</h3>
+                          <span className="p-hero__trait">{activeProfile.rules.personality.core_trait.replace(/_/g, " ")}</span>
+                          <p className="p-hero__desc">{activeProfile.rules.personality.description}</p>
                         </div>
                       </div>
                     )}
 
                     <div className="p-grid">
                       {/* ── Principles ── */}
-                      {RULES?.personality?.principles && (
+                      {activeProfile.rules?.personality?.principles && (
                         <div className="p-card p-card--principles">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">✦</span> Principles
                           </h4>
                           <ul className="p-list p-list--check">
-                            {RULES.personality.principles.map((p, i) => (
+                            {activeProfile.rules.personality.principles.map((p, i) => (
                               <li key={i}>{p}</li>
                             ))}
                           </ul>
@@ -3648,13 +3732,13 @@ export default function App() {
                       )}
 
                       {/* ── Avoid ── */}
-                      {RULES?.personality?.avoid && (
+                      {activeProfile.rules?.personality?.avoid && (
                         <div className="p-card p-card--avoid">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">⊘</span> Avoid
                           </h4>
                           <ul className="p-list p-list--cross">
-                            {RULES.personality.avoid.map((a, i) => (
+                            {activeProfile.rules.personality.avoid.map((a, i) => (
                               <li key={i}>{a}</li>
                             ))}
                           </ul>
@@ -3662,23 +3746,23 @@ export default function App() {
                       )}
 
                       {/* ── Thinking Style ── */}
-                      {RULES?.personality?.thinking_style && (
+                      {activeProfile.rules?.personality?.thinking_style && (
                         <div className="p-card p-card--thinking">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">💭</span> Thinking Style
                           </h4>
-                          <p className="p-card__text">{RULES.personality.thinking_style}</p>
+                          <p className="p-card__text">{activeProfile.rules.personality.thinking_style}</p>
                         </div>
                       )}
 
                       {/* ── Agents ── */}
-                      {CHARACTER?.agents && (
+                      {activeProfile.character?.agents && (
                         <div className="p-card p-card--wide p-card--agents">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">⚡</span> Multi-Agent Architecture
                           </h4>
                           <div className="p-agents">
-                            {Object.entries(CHARACTER.agents).map(([name, agent]) => (
+                            {Object.entries(activeProfile.character.agents).map(([name, agent]) => (
                               <div key={name} className={`p-agent p-agent--${name}`}>
                                 <div className="p-agent__head">
                                   <span className="p-agent__name">{name}</span>
@@ -3730,21 +3814,21 @@ export default function App() {
                       )}
 
                       {/* ── Purpose ── */}
-                      {PURPOSE?.mission && PURPOSE.priorities && (
+                      {activeProfile.purpose?.mission && activeProfile.purpose.priorities && (
                         <div className="p-card p-card--wide p-card--purpose">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">🎯</span> Mission &amp; priorities
-                            <span className="p-card__count">{PURPOSE.priorities.length}</span>
+                            <span className="p-card__count">{activeProfile.purpose.priorities.length}</span>
                           </h4>
                           <p className="p-purpose-mission">
-                            {PURPOSE.mission.statement.trim()}
+                            {activeProfile.purpose.mission.statement.trim()}
                           </p>
                           <div className="p-purpose-goal">
                             <span className="p-purpose-goal__label">primary goal</span>
-                            <code className="p-purpose-goal__id">{PURPOSE.mission.primary_goal}</code>
+                            <code className="p-purpose-goal__id">{activeProfile.purpose.mission.primary_goal}</code>
                           </div>
                           <div className="p-purpose-priorities">
-                            {PURPOSE.priorities.map((pr, idx) => (
+                            {activeProfile.purpose.priorities.map((pr, idx) => (
                               <div key={pr.id} className="p-purpose-priority">
                                 <div className="p-purpose-priority__head">
                                   <span className="p-purpose-priority__order">{idx + 1}</span>
@@ -3762,14 +3846,14 @@ export default function App() {
                       )}
 
                       {/* ── Energy field reactions ── */}
-                      {RULES?.energy_field && (
+                      {activeProfile.rules?.energy_field && (
                         <div className="p-card p-card--energy">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">⚡</span> Energy Field
                           </h4>
-                          <p className="p-card__text p-card__text--sm">{RULES.energy_field.description}</p>
+                          <p className="p-card__text p-card__text--sm">{activeProfile.rules.energy_field.description}</p>
                           <div className="p-energy-levels">
-                            {Object.entries(RULES.energy_field.reactions).map(([level, r]) => (
+                            {Object.entries(activeProfile.rules.energy_field.reactions).map(([level, r]) => (
                               <div key={level} className={`p-energy-level p-energy-level--${level}`}>
                                 <span className="p-energy-level__badge">{level}</span>
                                 <span className="p-energy-level__desc">{r.description.length > 80 ? r.description.slice(0, 80) + "…" : r.description}</span>
@@ -3777,7 +3861,7 @@ export default function App() {
                             ))}
                           </div>
                           <div className="p-thresholds">
-                            {Object.entries(RULES.energy_field.thresholds).map(([k, v]) => (
+                            {Object.entries(activeProfile.rules.energy_field.thresholds).map(([k, v]) => (
                               <div key={k} className="p-threshold">
                                 <span className="p-threshold__k">{k.replace(/_/g, " ")}</span>
                                 <span className="p-threshold__v">{v}</span>
@@ -3788,13 +3872,13 @@ export default function App() {
                       )}
 
                       {/* ── Kinematics ── */}
-                      {CHARACTER?.kinematics?.arm && (
+                      {activeProfile.character?.kinematics?.arm && (
                         <div className="p-card p-card--kin">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">🦾</span> Kinematics
                           </h4>
                           <div className="p-joints">
-                            {Object.entries(CHARACTER.kinematics.arm.joints).map(([name, j]) => (
+                            {Object.entries(activeProfile.character.kinematics.arm.joints).map(([name, j]) => (
                               <div key={name} className="p-joint">
                                 <span className="p-joint__name">{name}</span>
                                 <span className="p-joint__axis">{j.axis}</span>
@@ -3803,11 +3887,11 @@ export default function App() {
                               </div>
                             ))}
                           </div>
-                          {CHARACTER.kinematics.arm.reference_poses && (
+                          {activeProfile.character.kinematics.arm.reference_poses && (
                             <div className="p-poses">
                               <span className="p-poses__label">Reference Poses</span>
                               <div className="p-poses__grid">
-                                {Object.entries(CHARACTER.kinematics.arm.reference_poses).map(([name, vals]) => (
+                                {Object.entries(activeProfile.character.kinematics.arm.reference_poses).map(([name, vals]) => (
                                   <div key={name} className="p-pose">
                                     <span className="p-pose__name">{name}</span>
                                     <span className="p-pose__vals">[{vals.map(v => v.toFixed(2)).join(", ")}]</span>
@@ -3820,14 +3904,14 @@ export default function App() {
                       )}
 
                       {/* ── Memory ── */}
-                      {MEMORY?.entries && MEMORY.entries.length > 0 && (
+                      {activeProfile.memory?.entries && activeProfile.memory.entries.length > 0 && (
                         <div className="p-card p-card--memory">
                           <h4 className="p-card__title">
                             <span className="p-card__icon">🧠</span> Memory
-                            <span className="p-card__count">{MEMORY.entries.length}</span>
+                            <span className="p-card__count">{activeProfile.memory.entries.length}</span>
                           </h4>
                           <div className="p-memory-list">
-                            {MEMORY.entries.map((m, i) => (
+                            {activeProfile.memory.entries.map((m, i) => (
                               <div key={i} className={`p-memory p-memory--${m.category}`}>
                                 <div className="p-memory__head">
                                   <span className={`p-memory__cat p-memory__cat--${m.category}`}>{m.category}</span>
@@ -3926,14 +4010,14 @@ export default function App() {
               <div className="personality-scroll">
                 {configParseError ? (
                   <p className="pill pill--error" style={{ margin: "0.75rem" }}>Config parse error: {configParseError}</p>
-                ) : PURPOSE?.mission && PURPOSE.priorities ? (
+                ) : activeProfile.purpose?.mission && activeProfile.purpose.priorities ? (
                   <>
                     <div className="sk-header">
                       <div className="sk-header__info">
                         <h3 className="sk-header__title">Mission &amp; priorities</h3>
                         <p className="sk-header__sub">
-                          {PURPOSE.priorities.length} priorities (ordered) &middot;&nbsp;
-                          primary goal <code className="app__code">{PURPOSE.mission.primary_goal}</code>
+                          {activeProfile.purpose.priorities.length} priorities (ordered) &middot;&nbsp;
+                          primary goal <code className="app__code">{activeProfile.purpose.mission.primary_goal}</code>
                         </p>
                       </div>
                       <div className="sk-header__legend">
@@ -3943,11 +4027,11 @@ export default function App() {
 
                     <div className="sk-mission">
                       <span className="sk-mission__label">Mission</span>
-                      <p className="sk-mission__text">{PURPOSE.mission.statement.trim()}</p>
+                      <p className="sk-mission__text">{activeProfile.purpose.mission.statement.trim()}</p>
                     </div>
 
                     <div className="sk-grid">
-                      {PURPOSE.priorities.map((pr, idx) => (
+                      {activeProfile.purpose.priorities.map((pr, idx) => (
                         <div key={pr.id} className="sk-card sk-card--priority">
                           <div className="sk-card__top">
                             <span className="sk-card__type sk-card__type--priority">#{idx + 1}</span>
@@ -3963,7 +4047,7 @@ export default function App() {
                   </>
                 ) : (
                   <p style={{ color: "var(--text-dim)", fontSize: "0.75rem", padding: "0.75rem" }}>
-                    No purpose data found in config/purpose.yaml
+                    No purpose data found in config/{selectedProfile}/purpose.yaml
                   </p>
                 )}
               </div>

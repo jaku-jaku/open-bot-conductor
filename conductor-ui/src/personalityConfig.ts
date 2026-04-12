@@ -1,13 +1,15 @@
 /**
- * Parsed from repo `config/` YAML files at build time (`?raw` + yaml parse).
- * Provides structured data for the Personality tab visualization.
+ * Parsed from repo `config/` YAML files.
+ * Supports both build-time defaults (`config/default/`) and runtime loading
+ * of arbitrary character profiles via Tauri commands.
  */
 import { parse } from "yaml";
-import characterYamlRaw from "../../config/character.yaml?raw";
-import rulesYamlRaw from "../../config/rules.yaml?raw";
+import { invoke } from "@tauri-apps/api/core";
+import characterYamlRaw from "../../config/default/character.yaml?raw";
+import rulesYamlRaw from "../../config/default/rules.yaml?raw";
 import skillsYamlRaw from "../../config/skills.yaml?raw";
-import purposeYamlRaw from "../../config/purpose.yaml?raw";
-import memoryYamlRaw from "../../config/memory.yaml?raw";
+import purposeYamlRaw from "../../config/default/purpose.yaml?raw";
+import memoryYamlRaw from "../../config/default/memory.yaml?raw";
 
 /* ── Character ────────────────────────────────────────────────── */
 
@@ -111,13 +113,23 @@ export type MemoryConfig = {
   entries: MemoryEntry[];
 };
 
+/* ── Character profile bundle ────────────────────────────────── */
+
+export type CharacterProfile = {
+  name: string;
+  character: CharacterConfig | null;
+  rules: RulesConfig | null;
+  purpose: PurposeConfig | null;
+  memory: MemoryConfig | null;
+};
+
 /* ── Parse ────────────────────────────────────────────────────── */
 
 export let configParseError: string | null = null;
 
 const YAML_OPTS = { strict: false } as const;
 
-function safeParse<T>(raw: string, label: string): T | null {
+export function safeParse<T>(raw: string, label: string): T | null {
   try {
     return parse(raw, YAML_OPTS) as T;
   } catch (err) {
@@ -127,8 +139,51 @@ function safeParse<T>(raw: string, label: string): T | null {
   }
 }
 
+/* ── Build-time defaults (from config/default/) ──────────────── */
+
 export const CHARACTER = safeParse<CharacterConfig>(characterYamlRaw, "character.yaml");
 export const RULES = safeParse<RulesConfig>(rulesYamlRaw, "rules.yaml");
 export const SKILLS = safeParse<SkillsConfig>(skillsYamlRaw, "skills.yaml");
 export const PURPOSE = safeParse<PurposeConfig>(purposeYamlRaw, "purpose.yaml");
 export const MEMORY = safeParse<MemoryConfig>(memoryYamlRaw, "memory.yaml");
+
+export const DEFAULT_PROFILE: CharacterProfile = {
+  name: "default",
+  character: CHARACTER,
+  rules: RULES,
+  purpose: PURPOSE,
+  memory: MEMORY,
+};
+
+/* ── Runtime loading via Tauri ───────────────────────────────── */
+
+type TauriProfileData = {
+  name: string;
+  characterYaml: string | null;
+  rulesYaml: string | null;
+  purposeYaml: string | null;
+  memoryYaml: string | null;
+};
+
+export async function listCharacterProfiles(): Promise<string[]> {
+  return invoke<string[]>("list_character_profiles");
+}
+
+export async function loadCharacterProfile(name: string): Promise<CharacterProfile> {
+  if (name === "default") {
+    return DEFAULT_PROFILE;
+  }
+  const data = await invoke<TauriProfileData>("read_character_profile", { name });
+  return {
+    name: data.name,
+    character: data.characterYaml ? safeParse<CharacterConfig>(data.characterYaml, `${name}/character.yaml`) : null,
+    rules: data.rulesYaml ? safeParse<RulesConfig>(data.rulesYaml, `${name}/rules.yaml`) : null,
+    purpose: data.purposeYaml ? safeParse<PurposeConfig>(data.purposeYaml, `${name}/purpose.yaml`) : null,
+    memory: data.memoryYaml ? safeParse<MemoryConfig>(data.memoryYaml, `${name}/memory.yaml`) : null,
+  };
+}
+
+/** Config directory path prefix for a given character profile name. */
+export function profileConfigDir(name: string): string {
+  return `config/${name}`;
+}

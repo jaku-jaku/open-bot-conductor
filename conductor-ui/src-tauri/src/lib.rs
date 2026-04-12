@@ -731,6 +731,8 @@ fn brain_rot_start(
     state: State<'_, BrainRotChild>,
     ipc: Option<String>,
     character: Option<String>,
+    memory: Option<String>,
+    purpose: Option<String>,
     secrets_file: Option<String>,
 ) -> Result<(), String> {
     brain_rot_stop_inner(&state)?;
@@ -746,6 +748,18 @@ fn brain_rot_start(
             let c = c.trim();
             if !c.is_empty() {
                 cmd.arg("--character").arg(c);
+            }
+        }
+        if let Some(ref m) = memory {
+            let m = m.trim();
+            if !m.is_empty() {
+                cmd.arg("--memory").arg(m);
+            }
+        }
+        if let Some(ref p) = purpose {
+            let p = p.trim();
+            if !p.is_empty() {
+                cmd.arg("--purpose").arg(p);
             }
         }
         if let Some(ref s) = secrets_file {
@@ -1206,6 +1220,55 @@ fn whisper_available() -> Result<serde_json::Value, String> {
     }))
 }
 
+// ---- Character profile discovery ----
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterProfileData {
+    pub name: String,
+    pub character_yaml: Option<String>,
+    pub rules_yaml: Option<String>,
+    pub purpose_yaml: Option<String>,
+    pub memory_yaml: Option<String>,
+}
+
+/// Scan `config/` for subdirectories containing `character.yaml`.
+#[tauri::command]
+fn list_character_profiles() -> Result<Vec<String>, String> {
+    let config_dir = workspace_root().join("config");
+    let mut profiles = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&config_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                if entry.path().join("character.yaml").is_file() {
+                    profiles.push(entry.file_name().to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    profiles.sort();
+    Ok(profiles)
+}
+
+/// Read all YAML files for a character profile directory under `config/{name}/`.
+#[tauri::command]
+fn read_character_profile(name: String) -> Result<CharacterProfileData, String> {
+    let config_dir = workspace_root().join("config").join(&name);
+    if !config_dir.is_dir() {
+        return Err(format!("profile directory not found: config/{name}"));
+    }
+    let read_file = |filename: &str| -> Option<String> {
+        std::fs::read_to_string(config_dir.join(filename)).ok()
+    };
+    Ok(CharacterProfileData {
+        name,
+        character_yaml: read_file("character.yaml"),
+        rules_yaml: read_file("rules.yaml"),
+        purpose_yaml: read_file("purpose.yaml"),
+        memory_yaml: read_file("memory.yaml"),
+    })
+}
+
 // ---- yap dictate (live macOS Speech.framework transcription) ----
 
 pub struct YapChild {
@@ -1337,6 +1400,8 @@ pub fn run() {
             yap_start,
             yap_stop,
             yap_available,
+            list_character_profiles,
+            read_character_profile,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Conductor")

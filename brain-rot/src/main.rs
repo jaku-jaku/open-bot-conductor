@@ -148,7 +148,7 @@ struct Args {
     ipc: String,
 
     /// Character prompts + cameras + kinematics (YAML).
-    #[arg(long, env = "BRAIN_ROT_CHARACTER", default_value = "config/character.yaml")]
+    #[arg(long, env = "BRAIN_ROT_CHARACTER", default_value = "config/default/character.yaml")]
     character: PathBuf,
 
     /// Legacy topic filter used only when character file is absent.
@@ -227,11 +227,11 @@ struct Args {
     /// Persistent memory file (YAML). Built at runtime by the VOICE agent —
     /// observations, theories, people, and open questions accumulate here
     /// across sessions.
-    #[arg(long, env = "BRAIN_ROT_MEMORY", default_value = "config/memory.yaml")]
+    #[arg(long, env = "BRAIN_ROT_MEMORY", default_value = "config/default/memory.yaml")]
     memory: PathBuf,
 
     /// Mission and priorities (YAML). When present, prepended to every agent system prompt.
-    #[arg(long, env = "BRAIN_ROT_PURPOSE", default_value = "config/purpose.yaml")]
+    #[arg(long, env = "BRAIN_ROT_PURPOSE", default_value = "config/default/purpose.yaml")]
     purpose: PathBuf,
 
     /// Skills catalog (YAML). Used when `purpose.yaml` has `free_will: true`.

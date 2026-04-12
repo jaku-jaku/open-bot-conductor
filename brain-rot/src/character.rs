@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn repo_character_yaml_parses() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/character.yaml");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/default/character.yaml");
         let text = std::fs::read_to_string(&p).expect("read character.yaml");
         let _: CharacterFile = serde_yaml::from_str(&text).expect("parse character.yaml");
     }
