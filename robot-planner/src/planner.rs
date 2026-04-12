@@ -447,8 +447,12 @@ impl PurePursuit {
         let angle_to_target = (lookahead_pt.1 - pose.y).atan2(lookahead_pt.0 - pose.x);
         let heading_err = normalize_angle(angle_to_target - pose.theta);
 
-        // Target speed from profile (interpolated at progress)
-        let speed_idx = (*progress).min(speeds.len().saturating_sub(1));
+        // Target speed from profile — look one waypoint ahead so the robot
+        // uses the speed it should reach at the NEXT waypoint, not the speed
+        // it had at the waypoint it just passed.  This avoids the deadlock
+        // where speeds[0] = 0 (start from rest) would keep the robot frozen
+        // at progress=0 forever.
+        let speed_idx = (*progress + 1).min(speeds.len().saturating_sub(1));
         // Slow down when heading error is large (reduces overshoot in tight turns)
         let cos_factor = heading_err.cos().max(0.0);
         let v = speeds[speed_idx] * cos_factor;

@@ -197,6 +197,34 @@ button.danger {
   background: #c92a2a;
 }
 
+.start-arm-service-btn {
+  width: 100%;
+  padding: 0.65rem 1rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  background: #2b8a3e;
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  animation: pulse-green 1.8s ease-in-out infinite;
+}
+
+.start-arm-service-btn:hover {
+  background: #37b24d;
+}
+
+.start-arm-service-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  animation: none;
+}
+
+@keyframes pulse-green {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(43, 138, 62, 0.5); }
+  50% { box-shadow: 0 0 0 6px rgba(43, 138, 62, 0); }
+}
+
 .status {
   font-size: 0.85rem;
   padding: 0.35rem 0.6rem;
@@ -1326,6 +1354,11 @@ pre.skills-reply.mono {
   color: #eebefa;
 }
 
+.cc-card__icon--camera {
+  background: rgba(250, 180, 100, 0.12);
+  color: #fab464;
+}
+
 .cc-card__icon--client {
   background: rgba(120, 200, 180, 0.12);
   color: #8ce9c8;
@@ -2065,12 +2098,33 @@ html, body, #root {
   padding: 0.25rem 0.6rem;
 }
 
+/* Vertical resize handle (cameras + map height) */
+.resize-handle-h {
+  height: 5px;
+  flex-shrink: 0;
+  background: var(--border-muted);
+  cursor: row-resize;
+  transition: background 0.15s ease;
+  position: relative;
+  z-index: 5;
+}
+
+.resize-handle-h:hover,
+.resize-handle-h:active {
+  background: var(--accent);
+}
+
+.resize-handle-h::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
 /* Cameras + Map row */
 .center-visuals {
   display: grid;
   grid-template-columns: 2fr 1fr;
   flex-shrink: 0;
-  height: 230px;
   border-bottom: 1px solid var(--border-muted);
   overflow: hidden;
 }
@@ -2558,57 +2612,57 @@ html, body, #root {
     linear-gradient(135deg, transparent 55%, rgba(116, 143, 252, 0.4) 55%, rgba(116, 143, 252, 0.4) 70%, transparent 70%);
 }
 
-/* ── Agent latency stats bar ── */
+/* ── Agent latency stats bar (horizontal / compact) ── */
 .at-stats {
   display: flex;
+  flex-direction: column;
   gap: 0;
   border-bottom: 1px solid rgba(116, 143, 252, 0.1);
   flex-shrink: 0;
 }
 
-.at-stats__card {
-  flex: 1;
-  padding: 0.4rem 0.5rem 0.35rem;
+.at-stats__lane {
   display: flex;
-  flex-direction: column;
-  gap: 0.18rem;
-  border-right: 1px solid rgba(116, 143, 252, 0.08);
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.18rem 0.55rem;
+  border-bottom: 1px solid rgba(116, 143, 252, 0.05);
 }
-.at-stats__card:last-child { border-right: none; }
+.at-stats__lane:last-child { border-bottom: none; }
 
 .at-stats__agent {
-  font-size: 0.6rem;
+  font-size: 0.58rem;
   font-weight: 800;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
-  margin-bottom: 0.1rem;
+  letter-spacing: 0.04em;
   color: #5a5a72;
+  width: 2.6rem;
+  flex-shrink: 0;
 }
-.at-stats__card[data-agent="arm"]   .at-stats__agent { color: #748ffc; }
-.at-stats__card[data-agent="nav"]   .at-stats__agent { color: #69db7c; }
-.at-stats__card[data-agent="voice"] .at-stats__agent { color: #e4b158; }
+.at-stats__lane[data-agent="arm"]   .at-stats__agent { color: #748ffc; }
+.at-stats__lane[data-agent="nav"]   .at-stats__agent { color: #69db7c; }
+.at-stats__lane[data-agent="voice"] .at-stats__agent { color: #e4b158; }
 
-.at-stats__rows {
-  display: grid;
-  grid-template-columns: 2.2rem 1fr;
-  row-gap: 1px;
-  column-gap: 0.25rem;
+.at-stats__item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.2rem;
 }
-
-.at-stats__row {
-  display: contents;
+.at-stats__item + .at-stats__item::before {
+  content: "·";
+  color: #3e3e56;
+  font-size: 0.55rem;
+  margin-right: 0.15rem;
 }
 
 .at-stats__k {
-  font-size: 0.55rem;
+  font-size: 0.5rem;
   font-family: ui-monospace, monospace;
   color: #3e3e56;
-  text-align: right;
-  align-self: center;
 }
 
 .at-stats__v {
-  font-size: 0.62rem;
+  font-size: 0.58rem;
   font-family: ui-monospace, monospace;
   color: #a0a0c0;
   white-space: nowrap;
@@ -3563,4 +3617,20 @@ html, body, #root {
   background: rgba(80, 80, 180, 0.12);
   color: #9090d8;
   border: 1px solid #3a3a7a;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.nav-panel__cancel-btn {
+  background: rgba(200, 60, 60, 0.25);
+  color: #ff9090;
+  border: 1px solid #884040;
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 0.75rem;
+  cursor: pointer;
+  margin-left: auto;
+}
+.nav-panel__cancel-btn:hover {
+  background: rgba(200, 60, 60, 0.45);
 }

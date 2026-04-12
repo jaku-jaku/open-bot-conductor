@@ -1,6 +1,6 @@
 //! Multi-agent brain-rot: three parallel Gemini loops sharing one robot-gateway IPC connection.
 //!
-//!  ARM   (GEMINI_API_KEY)   – arm camera  → arm_cartesian + neck + expressive jibberish  (~4 s)
+//!  ARM   (GEMINI_API_KEY)   – arm camera  → arm_joints + neck + expressive jibberish     (~4 s)
 //!  NAV   (GEMINI_API_KEY_2) – head camera → cmd_vel only, silent navigation              (~2 s)
 //!  VOICE (GEMINI_API_KEY_3) – both cameras → speech + orchestration (arm/nav mode seeds) (~9 s)
 //!
@@ -373,9 +373,11 @@ impl JointSnapshot {
             let eff = self.effort.get(i).copied().unwrap_or(0.0);
             lines.push(format!("  {name}: pos={pos:.3}rad vel={vel:+.3}rad/s effort={eff:+.2}Nm"));
         }
-        let max_eff = self.effort.iter().cloned().fold(0.0f64, f64::max);
-        if max_eff > 5.0 {
-            lines.push(format!("  NOTE: High effort ({max_eff:.1}Nm) — possible external contact or backdriving."));
+        let max_eff = self.effort.iter().map(|e| e.abs()).fold(0.0f64, f64::max);
+        if max_eff > 100.0 {
+            lines.push(format!("  ⚠ IMPACT DETECTED: effort={max_eff:.0}Nm — arm is being sent to rest and going compliant."));
+        } else if max_eff > 50.0 {
+            lines.push(format!("  NOTE: Elevated effort ({max_eff:.1}Nm) — possible contact. Be cautious."));
         }
         lines.join("\n")
     }
@@ -1044,7 +1046,7 @@ fn build_arm_system_with_emotions(
         cfg.and_then(|c| c.system_prompt.as_deref()),
         cfg.and_then(|c| c.json_contract.as_deref()),
         "You are Maurice's arm-brain. Watch the arm camera, move the arm, make robot sounds.",
-        r#"Reply with exactly one JSON object: {"speech": string, "arm_cartesian": {...}|null, "neck_angle_deg": integer|null, "emotion": string|null, "neck_motion": string|null}"#,
+        r#"Reply with exactly one JSON object: {"speech": string, "arm_joints": [j1..j6]|null, "neck_angle_deg": integer|null, "emotion": string|null, "neck_motion": string|null}"#,
     );
     let context = format!(
         "\n\nCurrent arm_mode from orchestrator: {}\nContext seed: {}",
@@ -1085,8 +1087,9 @@ fn build_nav_system(
     if ostate.wall_nearby {
         context.push_str(
             "\n\n⚠ WALL_NEARBY=true: The arm camera detected a wall or obstacle dangerously \
-             close to the arm. You MUST back away immediately: set cmd_vel linear_x=-0.12 \
-             to retreat, then scan for open space. Do NOT move forward until wall_nearby clears."
+             close to the arm. You MUST spin away immediately: set cmd_vel linear_x=0, \
+             angular_z=0.6 to turn away from the wall (no reversing — no rear camera). \
+             Keep spinning until the camera shows open space, then drive forward."
         );
     }
     let mut out = format!("{}{}", base, context);
@@ -1151,7 +1154,7 @@ fn enqueue_speech(speech: &str, tts_tx: &mpsc::UnboundedSender<TtsCmd>, delay_ms
     }
 }
 
-/// Handle ARM agent Gemini result — dispatches arm_cartesian, neck, speech, emotion, and wall_nearby.
+/// Handle ARM agent Gemini result — dispatches arm_joints, neck, speech, emotion, and wall_nearby.
 async fn handle_arm_result(
     msg: GeminiResult,
     busy: &Arc<AtomicBool>,
@@ -1219,7 +1222,7 @@ async fn handle_arm_result(
                                     enqueue_speech(speech, tts_tx, tts_delay_ms);
                                 }
                             }
-                            // Emotion animation — takes priority over arm_cartesian when present.
+                            // Emotion animation — takes priority over arm_joints when present.
                             let emotion_played = if let Some(ename) = v
                                 .get("emotion")
                                 .and_then(|x| x.as_str())
@@ -1273,21 +1276,43 @@ async fn handle_arm_result(
                             } else {
                                 false
                             };
-                            // Arm cartesian (skip if an emotion animation was launched).
+                            // Arm joints (skip if an emotion animation was launched).
                             if !emotion_played {
-                                if let Some(ac) = v.get("arm_cartesian") {
-                                    if !ac.is_null() && ac.is_object() {
-                                        let x     = ac.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        let y     = ac.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        let z     = ac.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        let roll  = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        let pitch = ac.get("pitch").and_then(|v| v.as_f64()).unwrap_or(0.5);
-                                        let yaw   = ac.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                        let cmd = json!({"op":"arm_cartesian","x":x,"y":y,"z":z,"roll":roll,"pitch":pitch,"yaw":yaw});
-                                        if let Err(e) = write_ipc_locked(write, &cmd).await {
-                                            error!("[ARM] IPC arm_cartesian: {e:#}");
+                                // Try explicit arm_joints from the LLM response.
+                                let mut joints_sent = false;
+                                if let Some(aj) = v.get("arm_joints") {
+                                    if let Some(arr) = aj.as_array() {
+                                        let joints: Vec<f64> = arr.iter()
+                                            .filter_map(|v| v.as_f64())
+                                            .collect();
+                                        if joints.len() == 6 {
+                                            let cmd = json!({"op":"arm_joint_state","position":joints});
+                                            if let Err(e) = write_ipc_locked(write, &cmd).await {
+                                                error!("[ARM] IPC arm_joint_state: {e:#}");
+                                            } else {
+                                                info!("[ARM] IPC → arm_joint_state [{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}]",
+                                                    joints[0], joints[1], joints[2],
+                                                    joints[3], joints[4], joints[5]);
+                                                joints_sent = true;
+                                            }
                                         } else {
-                                            info!("[ARM] IPC → arm_cartesian x={x:.3} y={y:.3} z={z:.3}");
+                                            warn!("[ARM] arm_joints: expected 6 values, got {}", joints.len());
+                                        }
+                                    }
+                                }
+                                // Fallback: emotion was requested but lookup failed, and
+                                // no arm_joints were provided. Send rest pose so the arm
+                                // doesn't stay frozen.
+                                if !joints_sent {
+                                    let had_emotion_request = v.get("emotion")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .is_some();
+                                    if had_emotion_request {
+                                        warn!("[ARM] emotion failed and no arm_joints fallback — sending rest pose");
+                                        let rest = json!({"op":"arm_joint_state","position":[0.0,0.0,0.0,0.0,0.0,0.0]});
+                                        if let Err(e) = write_ipc_locked(write, &rest).await {
+                                            error!("[ARM] IPC arm rest fallback: {e:#}");
                                         }
                                     }
                                 }
@@ -1511,8 +1536,14 @@ async fn handle_voice_result(
                                 }
                             }
                             // Update orchestrator state.
-                            let arm_mode = v.get("arm_mode").and_then(|x| x.as_str()).unwrap_or("idle").to_string();
-                            let nav_mode = v.get("nav_mode").and_then(|x| x.as_str()).unwrap_or("idle").to_string();
+                            // Fall back to previous mode (not "idle") so a missing field doesn't kill movement.
+                            let prev = orchestrator.lock().await.clone();
+                            let arm_mode = v.get("arm_mode").and_then(|x| x.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or(prev.arm_mode);
+                            let nav_mode = v.get("nav_mode").and_then(|x| x.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or(prev.nav_mode);
                             let arm_seed = v.get("arm_seed").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let speech_text = v.get("speech").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
                             if let Some(ref m) = meta {
@@ -1603,19 +1634,14 @@ async fn dispatch_model_json(
             info!("IPC → gateway: cmd_vel lx={lx} az={az}");
         }
     }
-    if let Some(ac) = v.get("arm_cartesian") {
-        if !ac.is_null() && ac.is_object() {
-            let x     = ac.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let y     = ac.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let z     = ac.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let roll  = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let pitch = ac.get("pitch").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let yaw   = ac.get("yaw").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            write_ipc_locked(
-                write,
-                &json!({"op":"arm_cartesian","x":x,"y":y,"z":z,"roll":roll,"pitch":pitch,"yaw":yaw}),
-            ).await?;
-            info!("IPC → gateway: arm_cartesian x={x:.3} y={y:.3} z={z:.3}");
+    if let Some(aj) = v.get("arm_joints") {
+        if let Some(arr) = aj.as_array() {
+            let joints: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
+            if joints.len() == 6 {
+                write_ipc_locked(write, &json!({"op":"arm_joint_state","position":joints})).await?;
+                info!("IPC → gateway: arm_joint_state [{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}]",
+                    joints[0], joints[1], joints[2], joints[3], joints[4], joints[5]);
+            }
         }
     }
     if !skip_neck_angle {
@@ -1993,9 +2019,9 @@ async fn main() -> Result<()> {
 
     // Shared orchestrator state (ARM + NAV agents read this).
     let orchestrator: Arc<Mutex<OrchestratorState>> = Arc::new(Mutex::new(OrchestratorState {
-        arm_mode: "idle".to_string(),
-        nav_mode: "idle".to_string(),
-        arm_seed: String::new(),
+        arm_mode: "emotion".to_string(),
+        nav_mode: "explore".to_string(),
+        arm_seed: "Set emotion=look_around, neck_motion=slow_sweep — starting up!".to_string(),
         recent_speeches: VecDeque::new(),
         wall_nearby: false,
     }));
@@ -2086,6 +2112,13 @@ async fn run_multi_agent(
     nav_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     voice_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    // High-frequency safety check for joint effort spikes (impacts / collisions).
+    let mut safety_tick = interval(Duration::from_millis(200));
+    safety_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut impact_cooldown: Option<Instant> = None;
+    const EFFORT_IMPACT_THRESHOLD: f64 = 100.0;
+    const IMPACT_COOLDOWN_SECS: f64 = 3.0;
+
     let nav_enabled   = key2.is_some() || is_openai;
     let voice_enabled = key3.is_some() || is_openai;
 
@@ -2130,6 +2163,49 @@ async fn run_multi_agent(
                 ).await;
             }
 
+            // --- SAFETY: joint effort impact detection (200 ms) ---
+            _ = safety_tick.tick() => {
+                if let Some(snap) = joint_buf.lock().await.as_ref() {
+                    let max_eff = snap.effort.iter().map(|e| e.abs()).fold(0.0f64, f64::max);
+                    let in_cooldown = impact_cooldown
+                        .map(|t| t.elapsed().as_secs_f64() < IMPACT_COOLDOWN_SECS)
+                        .unwrap_or(false);
+                    if max_eff > EFFORT_IMPACT_THRESHOLD && !in_cooldown {
+                        warn!(
+                            "[SAFETY] Impact detected! max_effort={max_eff:.1} > {EFFORT_IMPACT_THRESHOLD} — \
+                             sending arm to rest + stopping base + going compliant"
+                        );
+                        impact_cooldown = Some(Instant::now());
+                        // 1. Arm to rest pose.
+                        let rest = json!({"op":"arm_joint_state","position":[0.0,0.0,0.0,0.0,0.0,0.0]});
+                        if let Err(e) = write_ipc_locked(&write, &rest).await {
+                            error!("[SAFETY] arm rest: {e:#}");
+                        }
+                        // 2. Stop the base.
+                        let stop = json!({"op":"cmd_vel","linear_x":0.0,"angular_z":0.0});
+                        if let Err(e) = write_ipc_locked(&write, &stop).await {
+                            error!("[SAFETY] cmd_vel stop: {e:#}");
+                        }
+                        // 3. Go compliant (disable active arm control so it yields).
+                        let compliant = json!({"op":"self_active_arm","enabled":false});
+                        if let Err(e) = write_ipc_locked(&write, &compliant).await {
+                            error!("[SAFETY] compliant: {e:#}");
+                        }
+                        // 4. Re-enable after cooldown (spawned task).
+                        let write_c = write.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs_f64(IMPACT_COOLDOWN_SECS)).await;
+                            let re_enable = json!({"op":"self_active_arm","enabled":true});
+                            if let Err(e) = write_ipc_locked(&write_c, &re_enable).await {
+                                error!("[SAFETY] re-enable arm: {e:#}");
+                            } else {
+                                info!("[SAFETY] arm re-enabled after impact cooldown");
+                            }
+                        });
+                    }
+                }
+            }
+
             // --- ARM tick ---
             _ = arm_tick.tick() => {
                 if paused.load(Ordering::Relaxed) { continue; }
@@ -2140,8 +2216,16 @@ async fn run_multi_agent(
                     .and_then(|c| c.cameras.as_ref())
                     .map(|v| v.iter().map(|s| s.as_str()).collect())
                     .unwrap_or_else(|| vec!["arm"]);
-                let frames = snapshot_cameras(&snap, &arm_cams);
-                if frames.is_empty() { continue; }
+                let mut frames = snapshot_cameras(&snap, &arm_cams);
+                // Fall back to front camera so arm agent still fires even without a wrist camera.
+                if frames.is_empty() {
+                    frames = snapshot_cameras(&snap, &["front"]);
+                    if frames.is_empty() {
+                        info!("[ARM] tick: no camera frames at all (arm or front) — skipping");
+                        continue;
+                    }
+                    info!("[ARM] tick: no arm camera — using front camera fallback");
+                }
 
                 let cycle_t0 = Instant::now();
                 emit_brain_trace(
@@ -2161,7 +2245,12 @@ async fn run_multi_agent(
                     (*emotions_arc).as_ref(),
                     (*neck_motions_arc).as_ref(),
                 );
-                let user_suf = agent_user_suffix(character.agents.arm.as_ref(), "Arm camera image above. Reply with JSON only.").to_string();
+                let has_arm_cam = arm_cams.iter().any(|c| snap.contains_key(*c));
+                let user_suf = if has_arm_cam {
+                    agent_user_suffix(character.agents.arm.as_ref(), "Arm camera image above. Reply with JSON only.").to_string()
+                } else {
+                    "Front camera image (arm camera unavailable). Focus on emotions and neck_motions from arm_seed. Reply with JSON only.".to_string()
+                };
                 let char_clone = character.clone();
 
                 // Snapshot joint state for the ARM agent — passed into spawn.

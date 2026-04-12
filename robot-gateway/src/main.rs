@@ -426,6 +426,15 @@ fn json_usize(v: &Value, key: &str) -> Option<usize> {
     })
 }
 
+const EFFORT_IMPACT_THRESHOLD: f64 = 100.0;
+const IMPACT_BACKOFF_RAD: f64 = 0.08;
+const IMPACT_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(1000);
+
+struct ImpactEvent {
+    positions: Vec<f64>,
+    efforts: Vec<f64>,
+}
+
 fn handle_ws_text(
     cfg: &GatewayConfig,
     t: &str,
@@ -440,12 +449,13 @@ fn handle_ws_text(
     skills_cache: &SkillsSnapshot,
     map_cache: &MapCache,
     pose_cache: &PoseCache,
-) {
+) -> Option<ImpactEvent> {
     let mut text = t.to_string();
+    let mut impact: Option<ImpactEvent> = None;
     loop {
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             warn!("rosbridge: invalid JSON ({} bytes), dropping", text.len());
-            return;
+            return None;
         };
 
         match v.get("op").and_then(|x| x.as_str()) {
@@ -464,7 +474,7 @@ fn handle_ws_text(
                     text = complete;
                     continue;
                 }
-                return;
+                return None;
             }
             Some("service_response") | Some("action_result") => {
                 if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
@@ -474,27 +484,25 @@ fn handle_ws_text(
                         }
                     }
                 }
-                return;
+                return None;
             }
             Some("publish") => {
                 let Some(topic) = v.get("topic").and_then(|x| x.as_str()) else {
-                    return;
+                    return None;
                 };
                 let Some(msg) = v.get("msg").cloned() else {
-                    return;
+                    return None;
                 };
                 if topic == cfg.topic_available_skills {
                     if let Ok(mut g) = skills_cache.lock() {
                         *g = Some(msg.clone());
                     }
                 }
-                // Cache the latest map for the planner
                 if topic == cfg.topic_map {
                     if let Ok(mut g) = map_cache.lock() {
                         *g = Some(msg.clone());
                     }
                 }
-                // Cache the latest robot pose for the planner
                 if cfg
                     .topic_amcl_pose
                     .as_deref()
@@ -512,6 +520,27 @@ fn handle_ws_text(
                     let text = msg.get("data").and_then(|v| v.as_str()).unwrap_or("");
                     info!("[CHAT_IN] 🎤 \"{text}\"");
                 }
+
+                // Effort-based impact detection on joint state messages
+                if channel == "joints" {
+                    if let Some(efforts) = msg.get("effort").and_then(|v| v.as_array()) {
+                        let max_eff = efforts.iter()
+                            .filter_map(|v| v.as_f64())
+                            .map(|e| e.abs())
+                            .fold(0.0f64, f64::max);
+                        if max_eff > EFFORT_IMPACT_THRESHOLD {
+                            let positions: Vec<f64> = msg.get("position")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                                .unwrap_or_default();
+                            let eff: Vec<f64> = efforts.iter()
+                                .filter_map(|v| v.as_f64())
+                                .collect();
+                            impact = Some(ImpactEvent { positions, efforts: eff });
+                        }
+                    }
+                }
+
                 let line = wrap_telemetry(cfg, topic.to_string(), msg);
                 match channel {
                     "image" => { let _ = image_tx.send(line); }
@@ -521,15 +550,17 @@ fn handle_ws_text(
                     "map" => { let _ = map_watch.send(line); }
                     _ => { let _ = broadcast_tx.send(line); }
                 }
-                return;
+                return impact;
             }
-            _ => return,
+            _ => return None,
         }
     }
 }
 
 async fn write_cmd_vel(write: &mut WsWrite, cfg: &GatewayConfig, linear_x: f64, angular_z: f64) -> Result<()> {
     use tokio_tungstenite::tungstenite::Message;
+    // No rear camera — hard-limit reverse to a tiny nudge. Prefer spin-180 + forward.
+    let linear_x = linear_x.max(-0.05);
     let twist = json!({
         "linear": {"x": linear_x, "y": 0.0, "z": 0.0},
         "angular": {"x": 0.0, "y": 0.0, "z": angular_z},
@@ -676,6 +707,63 @@ async fn drive_task(
     push(serde_json::json!({"channel": "drive_status", "state": final_state, "progress": if final_state == "done" { 1.0_f64 } else { progress as f64 / total as f64 }}));
 }
 
+async fn handle_impact(
+    ev: ImpactEvent,
+    write: &mut WsWrite,
+    cfg: &GatewayConfig,
+    self_active_arm: &Arc<AtomicBool>,
+    broadcast_tx: &broadcast::Sender<String>,
+    last_impact_at: &mut Option<std::time::Instant>,
+    impact_arm_disabled: &mut bool,
+) {
+    let now = std::time::Instant::now();
+    if let Some(prev) = *last_impact_at {
+        if now.duration_since(prev) < IMPACT_COOLDOWN {
+            return;
+        }
+    }
+
+    let max_eff = ev.efforts.iter().map(|e| e.abs()).fold(0.0f64, f64::max);
+    warn!(
+        "IMPACT DETECTED — max effort {max_eff:.1} (threshold {EFFORT_IMPACT_THRESHOLD:.0}), backing off"
+    );
+
+    // 1. Disable arm commands from brain-rot / IPC while we back off
+    self_active_arm.store(false, Ordering::Relaxed);
+    *impact_arm_disabled = true;
+    *last_impact_at = Some(now);
+
+    // 2. Stop the base immediately
+    if let Err(e) = write_cmd_vel(write, cfg, 0.0, 0.0).await {
+        error!("impact backoff cmd_vel stop: {e}");
+    }
+
+    // 3. Compute backed-off joint positions: yield in the direction of the
+    //    external force (opposite to motor effort) for each overloaded joint.
+    if ev.positions.len() >= 6 {
+        let mut backoff = ev.positions.clone();
+        for i in 0..backoff.len().min(6) {
+            let eff = ev.efforts.get(i).copied().unwrap_or(0.0);
+            if eff.abs() > EFFORT_IMPACT_THRESHOLD {
+                backoff[i] -= eff.signum() * IMPACT_BACKOFF_RAD;
+            }
+        }
+        if let Err(e) = write_arm_joints(write, cfg, backoff).await {
+            error!("impact backoff arm_joints: {e}");
+        }
+    }
+
+    // 4. Broadcast impact event on telemetry so UI / brain-rot can react
+    let impact_line = json!({
+        "channel": "impact",
+        "max_effort": max_eff,
+        "efforts": ev.efforts,
+    })
+    .to_string()
+        + "\n";
+    let _ = broadcast_tx.send(impact_line);
+}
+
 async fn robot_connection_loop(
     cfg: GatewayConfig,
     ws_rx: &mut mpsc::UnboundedReceiver<GatewayToRobot>,
@@ -716,20 +804,39 @@ async fn robot_connection_loop(
     let pose_cache2 = pose_cache.clone();
     let mut ros_fragments: HashMap<String, fragment::FragmentBuffer> = HashMap::new();
     let mut drive_warn_throttle = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut last_impact_at: Option<std::time::Instant> = None;
+    let mut impact_arm_disabled = false;
 
     // In-process IK solver — no external Python node required.
     kinematics::log_rest_pose();
 
     loop {
+        // Re-enable arm commands after impact cooldown expires
+        if impact_arm_disabled {
+            if let Some(t) = last_impact_at {
+                if t.elapsed() >= IMPACT_COOLDOWN {
+                    self_active_arm.store(true, Ordering::Relaxed);
+                    impact_arm_disabled = false;
+                    info!("impact cooldown expired — arm commands re-enabled");
+                }
+            }
+        }
+
         tokio::select! {
             m = read.next() => {
                 match m {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                        handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                        let impact = handle_ws_text(&cfg_arc, &t, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                        if let Some(ev) = impact {
+                            handle_impact(ev, &mut write, &cfg, &self_active_arm, &broadcast_tx, &mut last_impact_at, &mut impact_arm_disabled).await;
+                        }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
                         if let Ok(s) = String::from_utf8(b.to_vec()) {
-                            handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                            let impact = handle_ws_text(&cfg_arc, &s, &broadcast_tx, &image_tx, &joints_watch, &pose_watch, &odom_watch, &map_watch, &mut ros_fragments, &pending2, &skills_cache2, &map_cache2, &pose_cache2);
+                            if let Some(ev) = impact {
+                                handle_impact(ev, &mut write, &cfg, &self_active_arm, &broadcast_tx, &mut last_impact_at, &mut impact_arm_disabled).await;
+                            }
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
@@ -842,10 +949,10 @@ async fn robot_connection_loop(
                                 info!(
                                     "arm_cartesian_world: WB IK solved ({up:?}) \
                                      joints=[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}] \
-                                     base_delta=[{:.3},{:.3},{:.3}] cmd_vel=({lx:.3},{az:.3})",
+                                     base_delta=[fwd={:.3},dth={:.3}] cmd_vel=({lx:.3},{az:.3})",
                                     joints[0], joints[1], joints[2],
                                     joints[3], joints[4], joints[5],
-                                    wb.base_delta[0], wb.base_delta[1], wb.base_delta[2],
+                                    wb.base_delta[0], wb.base_delta[1],
                                 );
                                 // Send base motion first, then arm
                                 if lx.abs() > 1e-3 || az.abs() > 1e-3 {

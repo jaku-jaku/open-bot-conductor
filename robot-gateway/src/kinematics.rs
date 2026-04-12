@@ -8,9 +8,9 @@
 //!
 //! ## IK modes
 //! - **Arm-only** `ik_pos`: 3-DOF position (+ optional axis-up → 5 constraints).
-//! - **Whole-body** `ik_whole_body`: combines the 6-DOF arm with a 3-DOF planar
-//!   base (x, y, θ) for a 9-DOF solver.  The base contributes [Δx, Δy, Δθ] (world
-//!   frame) needed to reach targets outside the arm workspace.
+//! - **Whole-body** `ik_whole_body`: combines the 6-DOF arm with a 2-DOF
+//!   non-holonomic base (forward, θ) for an 8-DOF solver.  The base contributes
+//!   [Δforward, Δθ] compatible with differential-drive kinematics.
 //!
 //! Both use damped-least-squares (DLS) with a numerical Jacobian.
 
@@ -323,44 +323,40 @@ pub fn log_rest_pose() {
 /// Result of the whole-body IK solver.
 ///
 /// In addition to arm joint angles, the solver produces the required change in
-/// the mobile base pose (world frame).  Convert `base_delta` to cmd_vel with
-/// [`base_delta_to_cmd_vel`].
+/// the mobile base pose.  The base DOFs are non-holonomic (differential drive):
+/// `[Δforward (m), Δθ (rad)]`.  Convert to cmd_vel with [`base_delta_to_cmd_vel`].
 #[derive(Debug, Clone)]
 pub struct WholeBodySolution {
     pub arm_joints: [f64; 6],
-    /// Required base displacement in the **world** frame: [Δx (m), Δy (m), Δθ (rad)].
-    pub base_delta: [f64; 3],
+    /// Non-holonomic base displacement: [Δforward (m), Δθ (rad)].
+    /// Δforward is distance along the robot's heading; Δθ is rotation.
+    pub base_delta: [f64; 2],
 }
 
-/// Convert a world-frame base displacement to body-frame cmd_vel.
+/// Convert a non-holonomic base displacement `[Δforward, Δθ]` to cmd_vel.
 ///
-/// `base_theta`: current robot heading (radians, world frame).
 /// Returns `(linear_x, angular_z)` — single-shot velocity command.
 /// The caller should send a stop after `time_horizon_s` seconds.
 pub fn base_delta_to_cmd_vel(
-    base_delta: [f64; 3],
-    base_theta: f64,
+    base_delta: [f64; 2],
+    _base_theta: f64,
     time_horizon_s: f64,
 ) -> (f64, f64) {
-    let [dx, dy, dtheta] = base_delta;
-    let cos_th = base_theta.cos();
-    let sin_th = base_theta.sin();
-    let forward = cos_th * dx + sin_th * dy;
-    let lateral = -sin_th * dx + cos_th * dy;
-    let angular_z = dtheta + lateral.atan2(forward.max(0.01));
-
-    let linear_x = (forward / time_horizon_s).clamp(-0.35, 0.35);
-    let angular_z = (angular_z / time_horizon_s).clamp(-1.2, 1.2);
+    let [d_forward, d_theta] = base_delta;
+    let linear_x = (d_forward / time_horizon_s).clamp(-0.05, 0.35);
+    let angular_z = (d_theta / time_horizon_s).clamp(-1.2, 1.2);
     (linear_x, angular_z)
 }
 
 /// Compute the task vector (EE pose in world frame) + residual given current arm
-/// chain state, base delta increment, and initial base pose.
+/// chain state, non-holonomic base delta, and initial base pose.
+///
+/// `db`: `[Δforward, Δθ]` — forward displacement along heading, then rotation.
 ///
 /// Task layout: [p_x, p_y, p_z, a_world_x, a_world_y]  (last 2 optional)
 fn world_task(
     chain: &k::SerialChain<f64>,
-    db: [f64; 3],
+    db: [f64; 2],
     base_pose: [f64; 3],
     target_world: [f64; 3],
     up_axis: Option<UpAxis>,
@@ -368,10 +364,13 @@ fn world_task(
     chain.update_transforms();
     let iso = chain.end_transform();
 
-    let bth = base_pose[2] + db[2];
+    let bth = base_pose[2] + db[1];
     let r_world = Rotation3::new(Vector3::new(0.0, 0.0, bth));
     let p_base = iso.translation.vector;
-    let p_world = r_world * p_base + Vector3::new(base_pose[0] + db[0], base_pose[1] + db[1], 0.0);
+    // Forward displacement is along the (post-rotation) heading
+    let fwd_x = db[0] * bth.cos();
+    let fwd_y = db[0] * bth.sin();
+    let p_world = r_world * p_base + Vector3::new(base_pose[0] + fwd_x, base_pose[1] + fwd_y, 0.0);
 
     let n = if up_axis.is_some() { 5 } else { 3 };
     let mut task = DVector::<f64>::zeros(n);
@@ -390,10 +389,14 @@ fn world_task(
     (task, res, pos_err)
 }
 
-/// Whole-body IK: solve for arm joints **and** a planar base displacement
-/// (`[Δx, Δy, Δθ]` in world frame) so the EE reaches `target_world`.
+/// Whole-body IK: solve for arm joints **and** a non-holonomic base displacement
+/// (`[Δforward, Δθ]`) so the EE reaches `target_world`.
 ///
-/// The solver uses a 9-DOF numerical Jacobian (`[q1..q6, Δbx, Δby, Δbθ]`).
+/// The solver uses an 8-DOF numerical Jacobian (`[q1..q6, Δforward, Δθ]`).
+/// The base DOFs are non-holonomic (differential drive): forward displacement
+/// along the heading plus rotation.  This avoids the spin-to-align behaviour
+/// that a holonomic `[Δx, Δy, Δθ]` model produces on a diff-drive robot.
+///
 /// Base DOFs are regularised more heavily than arm DOFs (via `LAMBDA2_BASE`)
 /// to keep base movement minimal unless the arm alone cannot reach the target.
 ///
@@ -405,25 +408,25 @@ pub fn ik_whole_body(
     seed: Option<[f64; 6]>,
 ) -> Result<WholeBodySolution> {
     const LAMBDA2_ARM: f64 = 0.01;
-    const LAMBDA2_BASE: f64 = 0.25;  // penalise base motion more
+    const LAMBDA2_BASE: f64 = 0.25;
     const ALPHA: f64 = 0.7;
     const MAX_ITER: usize = 300;
     const POS_TOL: f64 = 2e-3;
     const AXIS_TOL: f64 = 0.02;
     const EPS: f64 = 1e-6;
+    const N_DOF: usize = 8; // 6 arm + 2 base (forward, θ)
 
     let chain = build_chain();
     let mut q: [f64; 6] = seed.unwrap_or([0.0; 6]);
     chain.set_joint_positions(&q).map_err(|e| anyhow!("WB seed: {e}"))?;
 
-    let mut db = [0.0f64; 3];  // base delta [Δbx, Δby, Δbθ], starts at zero
+    let mut db = [0.0f64; 2]; // [Δforward, Δθ]
     let n_res = if up_axis.is_some() { 5 } else { 3 };
 
-    // Per-DOF DLS penalty: first 6 = arm, last 3 = base
-    let lambda_per_dof: [f64; 9] = [
+    let lambda_per_dof: [f64; N_DOF] = [
         LAMBDA2_ARM, LAMBDA2_ARM, LAMBDA2_ARM,
         LAMBDA2_ARM, LAMBDA2_ARM, LAMBDA2_ARM,
-        LAMBDA2_BASE, LAMBDA2_BASE, LAMBDA2_BASE,
+        LAMBDA2_BASE, LAMBDA2_BASE,
     ];
 
     for _iter in 0..MAX_ITER {
@@ -435,10 +438,9 @@ pub fn ik_whole_body(
         };
         if converged { break; }
 
-        // Build 9-DOF Jacobian (n_res × 9)
-        let mut j = DMatrix::<f64>::zeros(n_res, 9);
+        let mut j = DMatrix::<f64>::zeros(n_res, N_DOF);
 
-        // Arm columns 0..6 (perturb joint i)
+        // Arm columns 0..6
         for i in 0..6 {
             let mut q_plus = q;
             q_plus[i] = (q_plus[i] + EPS).clamp(LIMITS[i][0], LIMITS[i][1]);
@@ -450,18 +452,18 @@ pub fn ik_whole_body(
             for r in 0..n_res { j[(r, i)] = (t_plus[r] - task0[r]) / actual_eps; }
         }
 
-        // Base columns 6..9 (perturb Δbx, Δby, Δbθ analytically-friendly but kept numerical)
-        let base_eps = [[EPS, 0.0, 0.0], [0.0, EPS, 0.0], [0.0, 0.0, EPS]];
-        for (bi, eps_arr) in base_eps.iter().enumerate() {
-            let db_plus = [db[0] + eps_arr[0], db[1] + eps_arr[1], db[2] + eps_arr[2]];
+        // Base columns 6..8: perturb [Δforward, Δθ]
+        for bi in 0..2 {
+            let mut db_plus = db;
+            db_plus[bi] += EPS;
             let (t_plus, _, _) = world_task(&chain, db_plus, base_pose, target_world, up_axis);
             for r in 0..n_res { j[(r, 6 + bi)] = (t_plus[r] - task0[r]) / EPS; }
         }
 
-        // DLS with per-DOF regularisation: (JᵀJ + diag(λ)) Δq = Jᵀe
+        // DLS with per-DOF regularisation
         let jtj = j.transpose() * &j;
         let w = DMatrix::from_diagonal(&DVector::from_iterator(
-            9, lambda_per_dof.iter().copied(),
+            N_DOF, lambda_per_dof.iter().copied(),
         ));
         let lhs = jtj + w;
         let rhs = j.transpose() * &e;
@@ -470,14 +472,20 @@ pub fn ik_whole_body(
         for i in 0..6 {
             q[i] = (q[i] + ALPHA * dq_all[i]).clamp(LIMITS[i][0], LIMITS[i][1]);
         }
-        for i in 0..3 { db[i] += ALPHA * dq_all[6 + i]; }
+        for i in 0..2 { db[i] += ALPHA * dq_all[6 + i]; }
         chain.set_joint_positions(&q).map_err(|e| anyhow!("WB apply: {e}"))?;
     }
 
     // Final convergence check
-    let (_, _, pos_err) = world_task(&chain, db, base_pose, target_world, up_axis);
+    let (_, e_final, pos_err) = world_task(&chain, db, base_pose, target_world, up_axis);
     if pos_err > 5e-3 {
         bail!("WB IK not converged: pos_err={pos_err:.4} m");
+    }
+    if up_axis.is_some() {
+        let axis_err = (e_final[3].powi(2) + e_final[4].powi(2)).sqrt();
+        if axis_err > 0.05 {
+            bail!("WB IK axis not converged: axis_err={axis_err:.4} (pos_err={pos_err:.4} m)");
+        }
     }
     Ok(WholeBodySolution { arm_joints: q, base_delta: db })
 }

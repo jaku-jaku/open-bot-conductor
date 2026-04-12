@@ -607,8 +607,8 @@ export default function App() {
   } | null>(null);
   const jointRafRef = useRef<number | null>(null);
   /** cmd_vel: linear x (m/s), angular z (rad/s) — Twist uses SI units */
-  const [linear, setLinear] = useState(0.08);
-  const [angular, setAngular] = useState(0.35);
+  const [linear, setLinear] = useState(0.28);
+  const [angular, setAngular] = useState(0.85);
   const [ipcPreview, setIpcPreview] = useState("—");
   const [ipcMeta, setIpcMeta] = useState<{
     channel: string;
@@ -654,6 +654,7 @@ export default function App() {
   const [teleopRunning, setTeleopRunning] = useState(false);
   const [teleopLastError, setTeleopLastError] = useState<string | null>(null);
   const [teleopReceiverReply, setTeleopReceiverReply] = useState("");
+  const [cameraServiceReply, setCameraServiceReply] = useState("");
   const [mapStatus, setMapStatus] = useState<string>(
     "Waiting for /map (nav stack must publish OccupancyGrid)…",
   );
@@ -661,6 +662,7 @@ export default function App() {
   const [brainTtsText, setBrainTtsText] = useState("");
   const [brainTtsStatus, setBrainTtsStatus] = useState<string | null>(null);
   const [armUtilsReply, setArmUtilsReply] = useState<string | null>(null);
+  const [armRebooted, setArmRebooted] = useState(false);
   /** Manual joint slider positions (radians) for the Joint Controller panel. */
   const [jointSliders, setJointSliders] = useState<number[]>([0, 0, 0, 0, 0, 0]);
 
@@ -695,6 +697,7 @@ export default function App() {
   const [baseTarget, setBaseTarget] = useState<{ worldX: number; worldY: number } | null>(null);
   /** Auto-drive loop handle. When running, sends cmd_vel at ~5 Hz until close enough. */
   const autoDriveRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [isAutoDriving, setIsAutoDriving] = useState(false);
 
   /** When true, robot-gateway applies IPC `arm_joint_state` (brain-rot / Conductor stream). */
   const [selfActiveArm, setSelfActiveArm] = useState(() => {
@@ -749,6 +752,7 @@ export default function App() {
   const [navChangeMapTarget, setNavChangeMapTarget] = useState("");
   const [navDeleteMapTarget, setNavDeleteMapTarget] = useState("");
   const [navSvcBusy, setNavSvcBusy] = useState(false);
+  const navSvcAbort = useRef<AbortController | null>(null);
   const [navSvcReply, setNavSvcReply] = useState<{ ok: boolean; message: string } | null>(null);
 
   /** Repo root path (display only). */
@@ -791,7 +795,8 @@ export default function App() {
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const leftWidthBeforeCollapse = useRef(290);
   const [rightWidth, setRightWidth] = useState(310);
-  const draggingRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(null);
+  const [visualsHeight, setVisualsHeight] = useState(230);
+  const draggingRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | { side: "visuals"; startY: number; startHeight: number } | null>(null);
 
   // ── Brain trace Gantt timeline data ───────────────────────────────────────
   type TimelineCycle = {
@@ -917,6 +922,8 @@ export default function App() {
   useEffect(() => {
     if (brRunning) {
       setLeftSvcDetailsOpen((s) => ({ ...s, brain: false }));
+      setLogTab("timeline");
+      setLogPanelOpen(true);
     } else {
       setLeftSvcDetailsOpen((s) => ({ ...s, brain: true }));
     }
@@ -1179,16 +1186,23 @@ export default function App() {
     } catch (e) { setLastError(String(e)); }
   }, [robotPoseRef, baseTarget]);
 
+  // Stable ref so the setInterval closure always calls the latest version
+  // even when baseTarget or robotPoseRef.current change.
+  const sendBaseTargetCmdVelRef = useRef(sendBaseTargetCmdVel);
+  useEffect(() => { sendBaseTargetCmdVelRef.current = sendBaseTargetCmdVel; }, [sendBaseTargetCmdVel]);
+
   /** Start/stop automatic base-target following at 5 Hz. */
   const toggleAutoDrive = useCallback(() => {
     if (autoDriveRef.current !== null) {
       clearInterval(autoDriveRef.current);
       autoDriveRef.current = null;
+      setIsAutoDriving(false);
       void invoke("gateway_send", { line: JSON.stringify({ op: "cmd_vel", linear_x: 0, angular_z: 0 }) }).catch(() => {});
     } else {
-      autoDriveRef.current = setInterval(() => { void sendBaseTargetCmdVel(); }, 200);
+      autoDriveRef.current = setInterval(() => { void sendBaseTargetCmdVelRef.current(); }, 200);
+      setIsAutoDriving(true);
     }
-  }, [sendBaseTargetCmdVel]);
+  }, []);
 
   /** Called from 3D viewer drag; updates x/y/z only, keeps orientation. */
   const handleEEDrag = useCallback((x: number, y: number, z: number) => {
@@ -1762,6 +1776,8 @@ export default function App() {
   const callNavService = useCallback(
     async (service: string, srvType: string, args?: Record<string, unknown>) => {
       if (navSvcBusy) return;
+      const abort = new AbortController();
+      navSvcAbort.current = abort;
       setNavSvcBusy(true);
       setNavSvcReply(null);
       const line = JSON.stringify({
@@ -1773,19 +1789,30 @@ export default function App() {
       });
       try {
         const raw = await invoke<string>("skills_invoke", { addr: skillsAddr, line });
+        if (abort.signal.aborted) return;
         let parsed: { success?: boolean; ok?: boolean; message?: string; error?: string };
         try { parsed = JSON.parse(raw) as typeof parsed; } catch { parsed = {}; }
         const ok = parsed.success ?? parsed.ok ?? false;
         const message = parsed.message ?? parsed.error ?? (ok ? "OK" : "Failed");
         setNavSvcReply({ ok: Boolean(ok), message: String(message) });
       } catch (e) {
-        setNavSvcReply({ ok: false, message: String(e) });
+        if (!abort.signal.aborted) {
+          setNavSvcReply({ ok: false, message: String(e) });
+        }
       } finally {
+        navSvcAbort.current = null;
         setNavSvcBusy(false);
       }
     },
     [navSvcBusy, skillsAddr],
   );
+
+  const cancelNavService = useCallback(() => {
+    navSvcAbort.current?.abort();
+    navSvcAbort.current = null;
+    setNavSvcBusy(false);
+    setNavSvcReply({ ok: false, message: "Cancelled by user" });
+  }, []);
 
   const runArmUtils = useCallback(
     async (command: "torque_on" | "torque_off" | "reboot_arm") => {
@@ -1803,6 +1830,8 @@ export default function App() {
       });
       const r = await skillsInvoke(line);
       setArmUtilsReply(r ? formatJsonMaybe(r) : null);
+      if (command === "reboot_arm") setArmRebooted(true);
+      if (command === "torque_on") setArmRebooted(false);
     },
     [skillsInvoke],
   );
@@ -1875,6 +1904,30 @@ export default function App() {
       } catch (e) {
         setTeleopLastError(String(e));
         setTeleopReceiverReply("");
+      } finally {
+        setSkillsBusy(false);
+      }
+    },
+    [skillsAddr],
+  );
+
+  const callCameraService = useCallback(
+    async (start: boolean) => {
+      setSkillsBusy(true);
+      setLastError(null);
+      const line = JSON.stringify({
+        op: "call_service",
+        id: `camera-${Date.now()}`,
+        service: "/mars/camera/start",
+        type: "std_srvs/srv/SetBool",
+        args: { data: start },
+      });
+      try {
+        const r = await invoke<string>("skills_invoke", { addr: skillsAddr, line });
+        setCameraServiceReply(r);
+      } catch (e) {
+        setLastError(String(e));
+        setCameraServiceReply("");
       } finally {
         setSkillsBusy(false);
       }
@@ -2217,11 +2270,16 @@ export default function App() {
     const onMove = (e: MouseEvent) => {
       const d = draggingRef.current;
       if (d) {
-        const delta = e.clientX - d.startX;
-        if (d.side === "left") {
-          setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
+        if (d.side === "visuals") {
+          const delta = d.startY - e.clientY;
+          setVisualsHeight(Math.max(100, Math.min(600, d.startHeight + delta)));
         } else {
-          setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
+          const delta = e.clientX - d.startX;
+          if (d.side === "left") {
+            setLeftWidth(Math.max(180, Math.min(520, d.startWidth + delta)));
+          } else {
+            setRightWidth(Math.max(180, Math.min(520, d.startWidth - delta)));
+          }
         }
       }
     };
@@ -2657,6 +2715,44 @@ export default function App() {
             </div>
           </article>
 
+          <article className="cc-card cc-card--camera">
+            <div className="cc-card__top">
+              <span className="cc-card__icon cc-card__icon--camera" aria-hidden>
+                📷
+              </span>
+              <div>
+                <h2 className="cc-card__title">Camera</h2>
+                <p className="cc-card__desc">Robot camera driver (ROS 2 service)</p>
+              </div>
+            </div>
+            <p className="cc-card__hint" style={{ fontSize: "0.72rem", margin: "0.25rem 0" }}>
+              Calls <code className="app__code">/mars/camera/start</code> (SetBool) via skills IPC.
+              Ensure robot-gateway is running and the robot ROS stack is up.
+            </p>
+            <div className="cc-card__actions">
+              <button
+                type="button"
+                disabled={skillsBusy || !connected}
+                onClick={() => void callCameraService(true)}
+              >
+                Start camera
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={skillsBusy || !connected}
+                onClick={() => void callCameraService(false)}
+              >
+                Stop camera
+              </button>
+            </div>
+            {cameraServiceReply && (
+              <pre className="skills-reply mono" style={{ fontSize: "0.72rem", margin: "0.35rem 0 0" }}>
+                {cameraServiceReply}
+              </pre>
+            )}
+          </article>
+
           </div>{/* end cc-stack */}
         </div>{/* end Services side-section */}
 
@@ -2851,16 +2947,14 @@ export default function App() {
                       const fmt = (ms: number | null) =>
                         ms == null ? "—" : ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(2)}s`;
                       return (
-                        <div key={agent} className="at-stats__card" data-agent={agent}>
+                        <div key={agent} className="at-stats__lane" data-agent={agent}>
                           <span className="at-stats__agent">{agent}</span>
-                          <div className="at-stats__rows">
-                            {([["n", String(s.count || "—"), ""], ["last", fmt(s.last), ""], ["avg", fmt(s.avg), ""], ["p50", fmt(s.p50), ""], ["min", fmt(s.min), "at-stats__v--fast"], ["max", fmt(s.max), "at-stats__v--slow"]] as [string, string, string][]).map(([k, v, cls]) => (
-                              <div key={k} className="at-stats__row">
-                                <span className="at-stats__k">{k}</span>
-                                <span className={`at-stats__v${cls ? ` ${cls}` : ""}`}>{v}</span>
-                              </div>
-                            ))}
-                          </div>
+                          {([["n", String(s.count || "—"), ""], ["last", fmt(s.last), ""], ["avg", fmt(s.avg), ""], ["p50", fmt(s.p50), ""], ["min", fmt(s.min), "at-stats__v--fast"], ["max", fmt(s.max), "at-stats__v--slow"]] as [string, string, string][]).map(([k, v, cls]) => (
+                            <span key={k} className="at-stats__item">
+                              <span className="at-stats__k">{k}</span>
+                              <span className={`at-stats__v${cls ? ` ${cls}` : ""}`}>{v}</span>
+                            </span>
+                          ))}
                         </div>
                       );
                     })}
@@ -3134,8 +3228,18 @@ export default function App() {
           </div>
         </div>
 
+        {/* Cameras + Map vertical resize handle */}
+        <div
+          className="resize-handle-h"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            draggingRef.current = { side: "visuals", startY: e.clientY, startHeight: visualsHeight };
+          }}
+          title="Drag to resize cameras & map"
+        />
+
         {/* Cameras + Map row */}
-        <div className="center-visuals">
+        <div className="center-visuals" style={{ height: visualsHeight }}>
           <div className="center-visuals__cameras">
             <div className="center-visuals__bar">
               <span className="stage-label">Cameras</span>
@@ -3698,6 +3802,24 @@ export default function App() {
             {armUtilsReply}
           </pre>
         )}
+        {armRebooted && (
+          <div style={{ marginTop: "0.75rem" }}>
+            <button
+              type="button"
+              className="start-arm-service-btn"
+              disabled={skillsBusy}
+              onClick={() => void runArmUtils("torque_on")}
+            >
+              Start Arm Service
+            </button>
+            <p
+              className="mono"
+              style={{ fontSize: "0.7rem", color: "#8a8aaa", marginTop: "0.35rem" }}
+            >
+              Arm rebooted — torque is off. Click to re-enable.
+            </p>
+          </div>
+        )}
         </div>{/* end arm utils side-section */}
 
         <div className="side-section">
@@ -3858,8 +3980,10 @@ export default function App() {
             <button
               type="button"
               className="nav-panel__action-btn"
-              disabled={!connected || navSvcBusy}
-              title="Trigger grid scan-matcher to re-localize (std_srvs/Trigger → /navigation_grid_localizer/localize)"
+              disabled={!connected || navSvcBusy || navMode !== "navigation"}
+              title={navMode !== "navigation"
+                ? "Switch to navigation mode first — grid_localizer is only active in navigation mode"
+                : "Trigger grid scan-matcher to re-localize (std_srvs/Trigger → /navigation_grid_localizer/localize)"}
               onClick={() =>
                 void callNavService("/navigation_grid_localizer/localize", "std_srvs/srv/Trigger")
               }
@@ -3985,7 +4109,12 @@ export default function App() {
             </p>
           )}
           {navSvcBusy && (
-            <p className="nav-panel__reply nav-panel__reply--busy">Calling service…</p>
+            <p className="nav-panel__reply nav-panel__reply--busy">
+              Calling service…{" "}
+              <button type="button" className="nav-panel__cancel-btn" onClick={cancelNavService}>
+                Cancel
+              </button>
+            </p>
           )}
         </details>{/* end Mapping & Navigation */}
 
@@ -4385,12 +4514,12 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={autoDriveRef.current ? "secondary base-target__auto--on" : "secondary"}
+              className={isAutoDriving ? "secondary base-target__auto--on" : "secondary"}
               disabled={!connected || !baseTarget || !robotPoseRef.current}
               onClick={toggleAutoDrive}
               title={!robotPoseRef.current ? "Needs robot pose (AMCL)" : "Start/stop auto-driving to the base target at 5 Hz"}
             >
-              {autoDriveRef.current ? "⏹ Stop auto" : "▶ Auto drive"}
+              {isAutoDriving ? "⏹ Stop auto" : "▶ Auto drive"}
             </button>
             <button
               type="button"
@@ -4399,6 +4528,7 @@ export default function App() {
                 if (autoDriveRef.current) {
                   clearInterval(autoDriveRef.current);
                   autoDriveRef.current = null;
+                  setIsAutoDriving(false);
                 }
                 setBaseTarget(null);
               }}

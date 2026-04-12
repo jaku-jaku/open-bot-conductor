@@ -267,6 +267,7 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
     let lastRobotX = Number.NaN;
     let lastRobotY = Number.NaN;
     let lastRobotYaw = Number.NaN;
+    let mapRebuildPending = false;
 
     // ── World-frame compass + heading arrow ───────────────────────────────
     // World convention: Three.js +x = ROS east, Three.js -z = ROS north.
@@ -743,78 +744,88 @@ export function MauriceRobotViewer({ jointLiveRef, eeTarget, onEEDrag, mapMsgRef
         haloMesh.quaternion.copy(_parentInv.multiply(_worldBillboard));
       }
 
-      // ── Obstacle map overlay update ──────────────────────────────────────
-      const mapMsg = mapMsgRef?.current ?? null;
+      // ── Pose + heading (always runs — cheap) ─────────────────────────────
       const pose = robotPoseRef?.current ?? null;
       const robotX = pose?.worldX ?? 0;
       const robotY = pose?.worldY ?? 0;
       const robotYaw = pose?.yaw ?? 0;
 
-      // Rotate body-frame group so the robot mesh visually faces its heading
       bodyGroup.rotation.y = robotYaw;
 
-      if (mapMsg) {
+      // ── Obstacle map overlay update (throttled off the hot path) ─────────
+      const mapMsg = mapMsgRef?.current ?? null;
 
-        // Rebuild texture when map data changes or robot moves / rotates enough
+      if (mapMsg) {
         const mapChanged = mapMsg !== lastMapMsg;
         const movedEnough =
-          Math.abs(robotX - lastRobotX) > 0.02 || Math.abs(robotY - lastRobotY) > 0.02;
+          Math.abs(robotX - lastRobotX) > 0.05 || Math.abs(robotY - lastRobotY) > 0.05;
         const rotatedEnough =
-          !Number.isNaN(lastRobotYaw) && Math.abs(robotYaw - lastRobotYaw) > 0.015; // ~1 deg
+          !Number.isNaN(lastRobotYaw) && Math.abs(robotYaw - lastRobotYaw) > 0.03;
 
-        if (mapChanged || movedEnough || rotatedEnough) {
-          const info = mapMsg.info as Record<string, unknown> | undefined;
-          if (info) {
-            const mapW = Number(info.width) || 0;
-            const mapH = Number(info.height) || 0;
-            const res = Number(info.resolution) || 0.05;
-            const orig = info.origin as Record<string, unknown> | undefined;
-            const origPos = orig?.position as Record<string, unknown> | undefined;
-            const origX = Number(origPos?.x) || 0;
-            const origY = Number(origPos?.y) || 0;
+        if ((mapChanged || movedEnough || rotatedEnough) && !mapRebuildPending) {
+          mapRebuildPending = true;
+          const snapX = robotX;
+          const snapY = robotY;
 
-            if (mapW > 0 && mapH > 0) {
-              const cellData = decodeOccupancyDataLocal(mapMsg.data, mapW * mapH);
+          // Run heavy pixel work in a microtask so it doesn't block the
+          // current animation frame — the robot mesh keeps rotating/moving
+          // smoothly while the texture catches up one frame later.
+          queueMicrotask(() => {
+            const info = mapMsg.info as Record<string, unknown> | undefined;
+            if (info) {
+              const mapW = Number(info.width) || 0;
+              const mapH = Number(info.height) || 0;
+              const res = Number(info.resolution) || 0.05;
+              const orig = info.origin as Record<string, unknown> | undefined;
+              const origPos = orig?.position as Record<string, unknown> | undefined;
+              const origX = Number(origPos?.x) || 0;
+              const origY = Number(origPos?.y) || 0;
 
-              if (cellData) {
-                const ctx = mapOffscreen.getContext("2d")!;
-                const img = ctx.createImageData(MAP_TEX_SIZE, MAP_TEX_SIZE);
+              if (mapW > 0 && mapH > 0) {
+                const cellData = decodeOccupancyDataLocal(mapMsg.data, mapW * mapH);
 
-                for (let py = 0; py < MAP_TEX_SIZE; py++) {
-                  for (let px = 0; px < MAP_TEX_SIZE; px++) {
-                    // North-up sampling centred on robot position.
-                    // py=0 = world north, px=0 = west.
-                    const wu = robotX + (px / MAP_TEX_SIZE - 0.5) * 2 * MAP_VIEW_RADIUS;
-                    const wv = robotY + (0.5 - py / MAP_TEX_SIZE) * 2 * MAP_VIEW_RADIUS;
+                if (cellData) {
+                  const ctx = mapOffscreen.getContext("2d")!;
+                  const img = ctx.createImageData(MAP_TEX_SIZE, MAP_TEX_SIZE);
+                  const invSize = 1 / MAP_TEX_SIZE;
+                  const diameter = 2 * MAP_VIEW_RADIUS;
+                  const invRes = 1 / res;
 
-                    const col = Math.floor((wu - origX) / res);
-                    const row = Math.floor((wv - origY) / res);
-                    const idx = (py * MAP_TEX_SIZE + px) * 4;
+                  for (let py = 0; py < MAP_TEX_SIZE; py++) {
+                    const wv = snapY + (0.5 - py * invSize) * diameter;
+                    const row = Math.floor((wv - origY) * invRes);
+                    const rowOfs = row * mapW;
+                    for (let px = 0; px < MAP_TEX_SIZE; px++) {
+                      const wu = snapX + (px * invSize - 0.5) * diameter;
+                      const col = Math.floor((wu - origX) * invRes);
+                      const idx = (py * MAP_TEX_SIZE + px) * 4;
 
-                    if (col < 0 || col >= mapW || row < 0 || row >= mapH) {
-                      img.data[idx + 3] = 0; // fully transparent outside map bounds
-                    } else {
-                      const cell = cellData[row * mapW + col]!;
-                      if (cell < 0) {
-                        img.data[idx] = 60; img.data[idx + 1] = 60; img.data[idx + 2] = 85; img.data[idx + 3] = 55;
-                      } else if (cell === 0) {
+                      if (col < 0 || col >= mapW || row < 0 || row >= mapH) {
                         img.data[idx + 3] = 0;
                       } else {
-                        const t = Math.min(cell / 100, 1);
-                        img.data[idx] = 255;
-                        img.data[idx + 1] = Math.round(200 * (1 - t));
-                        img.data[idx + 2] = 0;
-                        img.data[idx + 3] = Math.round(160 + 95 * t);
+                        const cell = cellData[rowOfs + col]!;
+                        if (cell < 0) {
+                          img.data[idx] = 60; img.data[idx + 1] = 60; img.data[idx + 2] = 85; img.data[idx + 3] = 55;
+                        } else if (cell === 0) {
+                          img.data[idx + 3] = 0;
+                        } else {
+                          const t = Math.min(cell / 100, 1);
+                          img.data[idx] = 255;
+                          img.data[idx + 1] = Math.round(200 * (1 - t));
+                          img.data[idx + 2] = 0;
+                          img.data[idx + 3] = Math.round(160 + 95 * t);
+                        }
                       }
                     }
                   }
-                }
 
-                ctx.putImageData(img, 0, 0);
-                mapTexture.needsUpdate = true;
+                  ctx.putImageData(img, 0, 0);
+                  mapTexture.needsUpdate = true;
+                }
               }
             }
-          }
+            mapRebuildPending = false;
+          });
 
           lastMapMsg = mapMsg;
           lastRobotX = robotX;
