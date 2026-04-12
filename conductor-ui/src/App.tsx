@@ -59,31 +59,22 @@ const JOINT_CTRL_DEFS = [
   { name: "joint6", min: -0.8727, max: 0.3491 },
 ] as const;
 
-/** Skills palette — loaded from config/skills.yaml at build time.
- *  Each entry maps to a quick-launch button in the UI. */
-const SKILLS_PALETTE: SkillInfo[] = [
-  { id: "local/arm_zero_position", name: "arm_zero_position", type: "code", guidelines: "Move arm to zero/home position (all joints 0 rad).", inputs_json: '{"duration":"int"}' },
-  { id: "local/arm_move_to_xyz", name: "arm_move_to_xyz", type: "code", guidelines: "Move arm end-effector to Cartesian (x,y,z) in meters.", inputs_json: '{"x":"float","y":"float","z":"float","roll":"float","pitch":"float","yaw":"float","duration":"int"}' },
-  { id: "local/arm_circle_motion", name: "arm_circle_motion", type: "code", guidelines: "Trace a circle in YZ plane.", inputs_json: '{"center_x":"float","center_y":"float","center_z":"float","radius":"float","num_loops":"int","points_per_loop":"int","duration_per_point":"float"}' },
-  { id: "local/arm_utils", name: "arm_utils", type: "code", guidelines: "Low-level arm: torque_on, torque_off, reboot_arm.", inputs_json: '{"command":"str"}' },
-  { id: "innate-os/arm_draw_image_as_waypoints", name: "arm_draw_image_as_waypoints", type: "code", guidelines: "Draw an image as arm waypoints.", inputs_json: '{}' },
-  { id: "innate-os/head_emotion", name: "head_emotion", type: "code", guidelines: "Express emotion via head tilt.", inputs_json: '{"emotion":"str","repeat":"int"}' },
-  { id: "innate-os/navigate_to_position", name: "navigate_to_position", type: "code", guidelines: "Navigate to (x,y,theta) in radians.", inputs_json: '{"x":"float","y":"float","theta":"float","local_frame":"bool"}' },
-  { id: "innate-os/navigate_with_vision", name: "navigate_with_vision", type: "code", guidelines: "Vision-guided navigation with natural language.", inputs_json: '{"instruction":"str"}' },
-  { id: "innate-os/send_email", name: "send_email", type: "code", guidelines: "Send emergency email notification.", inputs_json: '{"subject":"str","message":"str","recipients":"list[str] | str"}' },
-  { id: "innate-os/send_picture_via_email", name: "send_picture_via_email", type: "code", guidelines: "Email with robot camera view attached.", inputs_json: '{"subject":"str","message":"str","recipient":"str"}' },
-  { id: "innate-os/retrieve_emails", name: "retrieve_emails", type: "code", guidelines: "Retrieve recent emails.", inputs_json: '{"count":"int"}' },
-  { id: "innate-os/scan_for_objects", name: "scan_for_objects", type: "code", guidelines: "Scan surroundings for objects.", inputs_json: '{"target_object":"str"}' },
-  { id: "innate-os/wave", name: "wave", type: "replay", guidelines: "Wave replay animation.", inputs_json: '{}' },
-  { id: "innate-os/record_position", name: "record_position", type: "code", guidelines: "Record arm position for board corner.", inputs_json: '{"corner":"str"}' },
-  { id: "innate-os/recalibrate_manual", name: "recalibrate_manual", type: "code", guidelines: "Recalibrate chessboard corner (A8/H8).", inputs_json: '{"corner":"str"}' },
-  { id: "innate-os/pick_up_piece_simple", name: "pick_up_piece_simple", type: "code", guidelines: "Pick and place chess piece.", inputs_json: '{"square":"str","place_square":"str","piece":"str","is_capture":"bool","speed":"float"}' },
-  { id: "innate-os/detect_opponent_move", name: "detect_opponent_move", type: "code", guidelines: "Detect opponent chess move via camera.", inputs_json: '{"robot_color":"str"}' },
-  { id: "innate-os/update_chess_state", name: "update_chess_state", type: "code", guidelines: "Apply UCI move to game state.", inputs_json: '{"move_uci":"str"}' },
-  { id: "innate-os/reset_chess_game", name: "reset_chess_game", type: "code", guidelines: "Reset chess to starting position.", inputs_json: '{"robot_color":"str"}' },
-  { id: "local/hello_mars", name: "hello_mars", type: "code", guidelines: "Sanity-check skill.", inputs_json: '{"name":"str","pause_s":"float"}' },
-  { id: "innate-os/pick_socks", name: "pick_socks", type: "learned", guidelines: "Learned pick-socks policy.", inputs_json: '{}', in_training: true },
-];
+/** Skills palette — derived from config/skills.yaml at build time.
+ *  Each entry maps to a quick-launch button in the UI.
+ *  Single source of truth: config/skills.yaml → personalityConfig.ts → here. */
+const SKILLS_PALETTE: SkillInfo[] = (SKILLS?.skills ?? []).map((sk) => ({
+  id: sk.id,
+  name: sk.name,
+  type: sk.type,
+  guidelines: sk.guidelines ?? "",
+  inputs_json: sk.inputs ? JSON.stringify(sk.inputs) : "{}",
+  in_training: sk.in_training ?? false,
+  directory: sk.directory,
+}));
+
+/** The drawing skill ID — must match gateway INTERNAL_SKILL_ID_DRAW_IMAGE_WAYPOINTS
+ *  and innate-os skills_action_server._compute_skill_id for arm_draw_image_as_waypoints.py. */
+const DRAW_SKILL_ID = "innate-os/arm_draw_image_as_waypoints";
 
 /** Group skills by category for the palette. */
 const PALETTE_GROUPS: { label: string; filter: (s: SkillInfo) => boolean }[] = [
@@ -894,6 +885,15 @@ export default function App() {
   /** Text published as std_msgs/String to `/brain/tts` (innate-os brain_client TTS). */
   const [brainTtsText, setBrainTtsText] = useState("");
   const [brainTtsStatus, setBrainTtsStatus] = useState<string | null>(null);
+  /** Supervisor text injection → brain-rot via chat_in. */
+  const [supervisorText, setSupervisorText] = useState("");
+  const [supervisorLog, setSupervisorLog] = useState<{ ts: number; text: string; reward?: number }[]>([]);
+  const supervisorMaxEntries = 50;
+  /** Last reward value sent (-5..+5). */
+  const [lastReward, setLastReward] = useState<number | null>(null);
+  /** Supervisor panel drag position (offset from default). */
+  const [supPos, setSupPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const supDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
   const [armUtilsReply, setArmUtilsReply] = useState<string | null>(null);
   const [armRebooted, setArmRebooted] = useState(false);
   /** Manual joint slider positions (radians) for the Joint Controller panel. */
@@ -1637,6 +1637,74 @@ export default function App() {
     }
   }, [brainTtsText]);
 
+  // ── Supervisor: text injection + reward RL ─────────────────────────────────
+
+  const REWARD_SCALE: { value: number; emoji: string; label: string }[] = [
+    { value: -5, emoji: "💀", label: "Terrible" },
+    { value: -4, emoji: "😡", label: "Very bad" },
+    { value: -3, emoji: "👎", label: "Bad" },
+    { value: -2, emoji: "😒", label: "Not good" },
+    { value: -1, emoji: "😕", label: "Meh" },
+    { value:  0, emoji: "😐", label: "Neutral" },
+    { value:  1, emoji: "🙂", label: "Okay" },
+    { value:  2, emoji: "👍", label: "Good" },
+    { value:  3, emoji: "😊", label: "Nice" },
+    { value:  4, emoji: "🌟", label: "Great" },
+    { value:  5, emoji: "🏆", label: "Excellent" },
+  ];
+
+  const sendSupervisorText = useCallback(async () => {
+    const text = supervisorText.trim();
+    if (!text) return;
+    const line = JSON.stringify({ op: "chat_in", text: `[SUPERVISOR] ${text}` });
+    try {
+      await invoke("gateway_send", { line });
+      setSupervisorLog((prev) => {
+        const next = [...prev, { ts: Date.now(), text }];
+        return next.length > supervisorMaxEntries ? next.slice(-supervisorMaxEntries) : next;
+      });
+      setSupervisorText("");
+    } catch (e) {
+      setLastError(String(e));
+    }
+  }, [supervisorText]);
+
+  const sendReward = useCallback(async (value: number, emoji: string, label: string) => {
+    const sign = value >= 0 ? "+" : "";
+    const rewardText = `[SUPERVISOR REWARD: ${sign}${value}/5 ${emoji}] ${label}`;
+    const line = JSON.stringify({ op: "chat_in", text: rewardText });
+    try {
+      await invoke("gateway_send", { line });
+      setLastReward(value);
+      setSupervisorLog((prev) => {
+        const next = [...prev, { ts: Date.now(), text: `${emoji} ${sign}${value}/5 — ${label}`, reward: value }];
+        return next.length > supervisorMaxEntries ? next.slice(-supervisorMaxEntries) : next;
+      });
+      setTimeout(() => setLastReward(null), 1500);
+    } catch (e) {
+      setLastError(String(e));
+    }
+  }, []);
+
+  // ── Supervisor panel drag ──────────────────────────────────────────────────
+  const onSupDragStart = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    supDragRef.current = { startX: e.clientX, startY: e.clientY, originX: supPos.x, originY: supPos.y };
+  }, [supPos]);
+
+  const onSupDragMove = useCallback((e: React.PointerEvent) => {
+    if (!supDragRef.current) return;
+    const dx = e.clientX - supDragRef.current.startX;
+    const dy = e.clientY - supDragRef.current.startY;
+    setSupPos({ x: supDragRef.current.originX + dx, y: supDragRef.current.originY + dy });
+  }, []);
+
+  const onSupDragEnd = useCallback(() => {
+    supDragRef.current = null;
+  }, []);
+
   // ── yap: check availability on mount ──────────────────────────────────────
   useEffect(() => {
     invoke<boolean>("yap_available")
@@ -2351,6 +2419,14 @@ export default function App() {
     });
     return skillsInvoke(line);
   }, [skillAction, skillId, skillInputs, skillsInvoke]);
+
+  const runDrawSkill = useCallback(() => {
+    const line = JSON.stringify({
+      op: "start_drawing_skill",
+      id: `draw-${Date.now()}`,
+    });
+    return skillsInvoke(line);
+  }, [skillsInvoke]);
 
   const callUdpReceiverService = useCallback(
     async (data: boolean) => {
@@ -3946,6 +4022,71 @@ export default function App() {
               </div>
             )}
 
+            {/* ── Supervisor overlay (draggable panel in 3D viewer) ── */}
+            <div
+              className="supervisor-overlay"
+              style={{ transform: `translate(${supPos.x}px, ${supPos.y}px)` }}
+            >
+              <div
+                className="supervisor-overlay__handle"
+                onPointerDown={onSupDragStart}
+                onPointerMove={onSupDragMove}
+                onPointerUp={onSupDragEnd}
+                onPointerCancel={onSupDragEnd}
+              >
+                <span className="supervisor-overlay__grip" />
+                <span className="supervisor-overlay__title">Supervisor</span>
+              </div>
+              <div className="supervisor-overlay__body">
+                <div className="supervisor-overlay__row">
+                  <input
+                    type="text"
+                    className="supervisor-overlay__input"
+                    value={supervisorText}
+                    onChange={(e) => setSupervisorText(e.target.value)}
+                    placeholder="Inject prompt…"
+                    disabled={!connected}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void sendSupervisorText();
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="supervisor-overlay__send"
+                    disabled={!connected || !supervisorText.trim()}
+                    onClick={() => void sendSupervisorText()}
+                  >
+                    Send
+                  </button>
+                </div>
+                <div className="supervisor-overlay__rewards">
+                  {REWARD_SCALE.map((r) => (
+                    <button
+                      key={r.value}
+                      type="button"
+                      className={`reward-btn reward-btn--overlay${lastReward === r.value ? " reward-btn--active" : ""}${r.value < 0 ? " reward-btn--neg" : r.value > 0 ? " reward-btn--pos" : " reward-btn--zero"}`}
+                      title={`${r.value >= 0 ? "+" : ""}${r.value}: ${r.label}`}
+                      disabled={!connected}
+                      onClick={() => void sendReward(r.value, r.emoji, r.label)}
+                    >
+                      <span className="reward-btn__emoji">{r.emoji}</span>
+                      <span className="reward-btn__val">{r.value >= 0 ? "+" : ""}{r.value}</span>
+                    </button>
+                  ))}
+                </div>
+                {supervisorLog.length > 0 && (
+                  <div className="supervisor-overlay__log">
+                    {supervisorLog.slice(-4).reverse().map((entry, i) => (
+                      <div key={i} className={`supervisor-overlay__log-row${entry.reward != null ? " supervisor-overlay__log-row--reward" : ""}`}>
+                        <span className="supervisor-overlay__log-time">{new Date(entry.ts).toLocaleTimeString()}</span>
+                        <span className="supervisor-overlay__log-text">{entry.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* ── E-STOP + Free Spirit (top-right) ── */}
             <div className="estop-overlay">
               <div className="estop-overlay__stack">
@@ -4927,6 +5068,8 @@ export default function App() {
         )}
         </div>{/* end Brain TTS side-section */}
 
+        {/* Supervisor moved to 3D viewer overlay */}
+
         {/* ── Mapping & Navigation ── */}
         <details className="side-section side-section--collapsible" open>
           <summary className="side-section__toggle">
@@ -5243,6 +5386,20 @@ export default function App() {
             );
           })}
         </div>
+
+        <h3 className="skills-subh">Test draw skill</h3>
+        <p className="mono" style={{ fontSize: "0.72rem", color: "#8a8aaa", margin: "0 0 0.5rem" }}>
+          Sends <code>start_drawing_skill</code> to the gateway which dispatches{" "}
+          <code>{DRAW_SKILL_ID}</code> via <code>execute_skill</code> action.
+        </p>
+        <button
+          type="button"
+          className="danger"
+          disabled={skillsBusy}
+          onClick={() => void runDrawSkill()}
+        >
+          Run draw skill
+        </button>
 
         <h3 className="skills-subh">ROS graph (rosapi)</h3>
         <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", marginBottom: "0.5rem" }}>

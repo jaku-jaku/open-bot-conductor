@@ -5293,3 +5293,191 @@ html, body, #root {
   line-height: 1.4;
   color: #7878a0;
 }
+
+/* ── Supervisor overlay (floats inside 3D viewer) ──────────────────────── */
+
+.supervisor-overlay {
+  position: absolute;
+  bottom: 3.8rem;
+  left: 0.75rem;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-width: min(22rem, 45%);
+  pointer-events: auto;
+}
+
+.supervisor-overlay__row {
+  display: flex;
+  gap: 0.35rem;
+  align-items: stretch;
+}
+
+.supervisor-overlay__input {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.78rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.4rem;
+  border: 1px solid rgba(80, 80, 140, 0.4);
+  background: rgba(14, 14, 34, 0.85);
+  backdrop-filter: blur(12px);
+  color: #d0d0f0;
+  transition: border-color 0.15s;
+}
+.supervisor-overlay__input::placeholder {
+  color: #5a5a8a;
+}
+.supervisor-overlay__input:focus {
+  border-color: #7c7cf0;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(124, 124, 240, 0.15);
+}
+
+.supervisor-overlay__send {
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  padding: 0.3rem 0.7rem;
+  border-radius: 0.4rem;
+  border: 1px solid rgba(80, 80, 160, 0.5);
+  background: rgba(42, 42, 94, 0.8);
+  backdrop-filter: blur(12px);
+  color: #d0d0f0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, transform 0.08s;
+}
+.supervisor-overlay__send:hover:not(:disabled) {
+  background: rgba(58, 58, 112, 0.9);
+  border-color: rgba(106, 106, 176, 0.7);
+}
+.supervisor-overlay__send:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.supervisor-overlay__send:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.supervisor-overlay__rewards {
+  display: flex;
+  gap: 0.2rem;
+  flex-wrap: wrap;
+}
+
+.reward-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.5rem;
+  border: 1px solid #2a2a45;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, transform 0.1s, box-shadow 0.15s;
+  padding: 0.15rem 0;
+  gap: 0.05rem;
+  position: relative;
+}
+
+.reward-btn--overlay {
+  width: 2rem;
+  height: 2.2rem;
+  background: rgba(20, 20, 42, 0.8);
+  backdrop-filter: blur(12px);
+}
+.reward-btn__emoji {
+  font-size: 0.9rem;
+  line-height: 1;
+}
+.reward-btn__val {
+  font-size: 0.5rem;
+  font-weight: 700;
+  line-height: 1;
+  color: #6868a0;
+  font-family: "JetBrains Mono", "Fira Code", monospace;
+}
+
+.reward-btn--neg { border-color: rgba(239, 68, 68, 0.2); }
+.reward-btn--pos { border-color: rgba(34, 197, 94, 0.2); }
+.reward-btn--zero { border-color: rgba(148, 148, 180, 0.15); }
+
+.reward-btn--neg:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.5);
+  transform: scale(1.12);
+}
+.reward-btn--pos:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.5);
+  transform: scale(1.12);
+}
+.reward-btn--zero:hover:not(:disabled) {
+  background: rgba(148, 148, 180, 0.08);
+  border-color: rgba(148, 148, 180, 0.4);
+  transform: scale(1.12);
+}
+
+.reward-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+.reward-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.reward-btn--active {
+  box-shadow: 0 0 12px rgba(124, 124, 240, 0.4);
+  transform: scale(1.15);
+}
+.reward-btn--active.reward-btn--neg {
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.5);
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.15);
+}
+.reward-btn--active.reward-btn--pos {
+  box-shadow: 0 0 14px rgba(34, 197, 94, 0.5);
+  border-color: rgba(34, 197, 94, 0.7);
+  background: rgba(34, 197, 94, 0.15);
+}
+.reward-btn--active.reward-btn--zero {
+  box-shadow: 0 0 12px rgba(148, 148, 180, 0.4);
+  border-color: rgba(148, 148, 180, 0.6);
+}
+
+.reward-btn--neg .reward-btn__val { color: #ef4444; }
+.reward-btn--pos .reward-btn__val { color: #22c55e; }
+
+.supervisor-overlay__log {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  max-height: 5rem;
+  overflow-y: auto;
+}
+
+.supervisor-overlay__log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-size: 0.62rem;
+  color: #9090c0;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.25rem;
+  background: rgba(14, 14, 30, 0.75);
+  backdrop-filter: blur(8px);
+}
+.supervisor-overlay__log-row--reward {
+  background: rgba(124, 124, 240, 0.08);
+}
+.supervisor-overlay__log-time {
+  font-family: "JetBrains Mono", "Fira Code", monospace;
+  font-size: 0.52rem;
+  color: #5a5a8a;
+  white-space: nowrap;
+}
+.supervisor-overlay__log-text {
+  flex: 1;
+  word-break: break-word;
+}

@@ -638,16 +638,112 @@ fn parse_scan_to_sectors(msg: &Value) -> ScanCache {
     cache
 }
 
-/// Replace bare `NaN`, `Infinity`, and `-Infinity` tokens with JSON `null`.
+/// Patch non-standard JSON emitted by rosbridge so `serde_json` can parse it.
 ///
-/// Rosbridge (Python `json.dumps` with `allow_nan=True`) emits these for IEEE-754
-/// special values in `sensor_msgs/LaserScan.ranges` and similar float arrays.
-/// They are not valid JSON, so we normalise them before `serde_json` parsing.
+/// Handles three classes of problems:
+///   1. Bare `NaN`, `Infinity`, `-Infinity` (Python `json.dumps(allow_nan=True)`)
+///      and their lowercase variants `nan`, `inf`, `-inf`.
+///   2. Elided array elements — some rosbridge builds omit non-finite values
+///      entirely, producing `[1.2,,,2.7]` or `[,1.2]`.  We insert `null` for
+///      every missing slot.
 fn sanitize_rosbridge_json(s: &str) -> String {
-    // Order matters: replace -Infinity before Infinity so we don't leave a stray `-`.
-    s.replace("-Infinity", "null")
-        .replace("Infinity", "null")
-        .replace("NaN", "null")
+    let mut out = String::with_capacity(s.len() + 64);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Skip JSON strings verbatim so we never mangle field names / values.
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'"' {
+                    break;
+                }
+                if c == b'\\' && i < len {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // --- empty array slots: `[,`  `,,`  `,]` → insert null ---------------
+        if b == b'[' || b == b',' {
+            out.push(b as char);
+            i += 1;
+            // Skip whitespace after `[` or `,`.
+            while i < len && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            if i < len {
+                let next = bytes[i];
+                // If the next meaningful char is `,` or `]` the slot is empty.
+                if (b == b'[' || b == b',') && (next == b',' || next == b']') {
+                    out.push_str("null");
+                }
+            }
+            continue;
+        }
+
+        // --- -Infinity / -inf (check before positive variants) ----------------
+        if b == b'-' && i + 1 < len {
+            if i + 9 <= len && &s[i..i + 9] == "-Infinity" {
+                out.push_str("null");
+                i += 9;
+                continue;
+            }
+            if i + 4 <= len && &s[i..i + 4] == "-inf" {
+                let after = if i + 4 < len { bytes[i + 4] } else { b',' };
+                if !after.is_ascii_alphanumeric() && after != b'_' {
+                    out.push_str("null");
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+
+        // Infinity / inf
+        if b == b'I' && i + 8 <= len && &s[i..i + 8] == "Infinity" {
+            out.push_str("null");
+            i += 8;
+            continue;
+        }
+        if b == b'i' && i + 3 <= len && &s[i..i + 3] == "inf" {
+            let after = if i + 3 < len { bytes[i + 3] } else { b',' };
+            if !after.is_ascii_alphanumeric() && after != b'_' {
+                out.push_str("null");
+                i += 3;
+                continue;
+            }
+        }
+
+        // NaN / nan
+        if b == b'N' && i + 3 <= len && &s[i..i + 3] == "NaN" {
+            out.push_str("null");
+            i += 3;
+            continue;
+        }
+        if b == b'n' && i + 3 <= len && &s[i..i + 3] == "nan" {
+            let after = if i + 3 < len { bytes[i + 3] } else { b',' };
+            if !after.is_ascii_alphanumeric() && after != b'_' {
+                out.push_str("null");
+                i += 3;
+                continue;
+            }
+        }
+
+        out.push(b as char);
+        i += 1;
+    }
+    out
 }
 
 fn handle_ws_text(
@@ -680,8 +776,14 @@ fn handle_ws_text(
                 match serde_json::from_str::<Value>(&sanitized) {
                     Ok(v) => v,
                     Err(e) => {
+                        let col = e.column().saturating_sub(1);
+                        let start = col.saturating_sub(40);
+                        let region: String = sanitized.chars().skip(start).take(80).collect();
                         let preview: String = text.chars().take(120).collect();
-                        warn!("rosbridge: invalid JSON ({} bytes), dropping: {e} — {preview:?}", text.len());
+                        warn!(
+                            "rosbridge: invalid JSON ({} bytes), dropping: {e} — around col {col}: {region:?} — start: {preview:?}",
+                            text.len()
+                        );
                         return None;
                     }
                 }
@@ -2401,3 +2503,46 @@ async fn main() -> Result<()> {
 // NOTE: kinematics and planner modules are provided by the `robot-planner` workspace crate.
 // brain-rot and conductor-ui can connect to the planner IPC socket (default /tmp/rg-planner.sock)
 // to query FK/IK and control navigation independently of the telemetry IPC.
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_rosbridge_json;
+
+    #[test]
+    fn nan_infinity() {
+        assert_eq!(
+            sanitize_rosbridge_json(r#"[NaN,Infinity,-Infinity,1.5]"#),
+            r#"[null,null,null,1.5]"#
+        );
+    }
+
+    #[test]
+    fn lowercase_nan_inf() {
+        assert_eq!(
+            sanitize_rosbridge_json(r#"[nan,inf,-inf,2.0]"#),
+            r#"[null,null,null,2.0]"#
+        );
+    }
+
+    #[test]
+    fn empty_slots() {
+        assert_eq!(
+            sanitize_rosbridge_json(r#"[,1.2,,3.4,,,5.6,]"#),
+            r#"[null,1.2,null,3.4,null,null,5.6,null]"#
+        );
+    }
+
+    #[test]
+    fn does_not_mangle_strings() {
+        let input = r#"{"nanosec":123,"frame_id":"infinity_NaN"}"#;
+        assert_eq!(sanitize_rosbridge_json(input), input);
+    }
+
+    #[test]
+    fn mixed() {
+        assert_eq!(
+            sanitize_rosbridge_json(r#"[1.0,,NaN,,-Infinity,2.0]"#),
+            r#"[1.0,null,null,null,null,2.0]"#
+        );
+    }
+}
