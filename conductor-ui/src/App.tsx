@@ -1682,7 +1682,6 @@ export default function App() {
           const line = JSON.stringify({ op: "chat_in", text });
           invoke("gateway_send", { line }).catch(() => {});
         }
-        invoke("mac_say", { text }).catch(() => {});
       });
       unlistenStopped = await listen("yap-stopped", () => {
         if (!cancelled) setYapRunning(false);

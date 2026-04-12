@@ -679,8 +679,9 @@ fn handle_ws_text(
                 let sanitized = sanitize_rosbridge_json(&text);
                 match serde_json::from_str::<Value>(&sanitized) {
                     Ok(v) => v,
-                    Err(_) => {
-                        warn!("rosbridge: invalid JSON ({} bytes), dropping", text.len());
+                    Err(e) => {
+                        let preview: String = text.chars().take(120).collect();
+                        warn!("rosbridge: invalid JSON ({} bytes), dropping: {e} — {preview:?}", text.len());
                         return None;
                     }
                 }
@@ -1704,6 +1705,11 @@ async fn handle_ipc_client(
                                         continue;
                                     }
                                 }
+                            }
+                            if !trimmed.starts_with('{') {
+                                debug!("IPC: dropping non-JSON line ({} bytes) from {source}", trimmed.len());
+                                line.clear();
+                                continue;
                             }
                             if ws_tx.send(GatewayToRobot::IpcLine { line: trimmed.to_string(), source }).is_err() {
                                 break;
