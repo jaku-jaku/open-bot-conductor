@@ -72,33 +72,49 @@ impl CharacterFile {
         best.map(|(_, id)| id)
     }
 
-    pub fn build_multimodal_prompt(&self) -> String {
+    /// Static character context suitable for the Gemini `systemInstruction` field.
+    /// Contains voice persona, motion rules, kinematics, and the JSON contract.
+    /// Keeping this out of the user turn enables server-side prompt caching.
+    pub fn build_system_instruction(&self) -> String {
         let kin = serde_yaml::to_string(&self.kinematics).unwrap_or_else(|e| {
             tracing::warn!("serialize kinematics for prompt: {e}");
             String::new()
         });
         format!(
-            "{}\n\n{}\n\nKinematics (from URDF, YAML):\n{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\nKinematics (from URDF, YAML):\n{}\n\n{}",
             self.prompts.voice_persona.trim(),
             self.prompts.motion_and_arm.trim(),
             kin.trim(),
             self.prompts.json_contract.trim(),
-            self.prompts.combined_user_suffix.trim(),
         )
     }
+
+    /// Dynamic per-turn user suffix (camera label hint + JSON-only directive).
+    /// Append joint telemetry to this before sending.
+    pub fn build_user_suffix(&self) -> &str {
+        self.prompts.combined_user_suffix.trim()
+    }
+
 }
 
-/// Strip optional ```json fences; parse first JSON object in string.
+/// Strip optional ``` / ```json fences; parse first JSON object in string.
 pub fn extract_json_object(text: &str) -> Result<Value> {
     let t = text.trim();
     if let Ok(v) = serde_json::from_str::<Value>(t) {
         return Ok(v);
     }
     if let Some(i) = t.find("```") {
-        let after = t[i + 3..].trim_start();
-        let after = after.strip_prefix("json").unwrap_or(after).trim();
-        if let Some(end) = after.find("```") {
-            let inner = after[..end].trim();
+        let mut after = t[i + 3..].trim_start();
+        if let Some(rest) = after.strip_prefix("json") {
+            after = rest.trim_start();
+        }
+        let inner = if let Some(end) = after.find("```") {
+            &after[..end]
+        } else {
+            after
+        };
+        let inner = inner.trim();
+        if !inner.is_empty() {
             if let Ok(v) = serde_json::from_str::<Value>(inner) {
                 return Ok(v);
             }
@@ -126,5 +142,22 @@ mod tests {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/character.yaml");
         let text = std::fs::read_to_string(&p).expect("read character.yaml");
         let _: CharacterFile = serde_yaml::from_str(&text).expect("parse character.yaml");
+    }
+
+    #[test]
+    fn extract_json_object_unclosed_fence() {
+        let s = r#"```json
+{"speech": "hi", "cmd_vel": null, "arm_position_rad": null}"#;
+        let v = extract_json_object(s).expect("parse");
+        assert_eq!(v["speech"], "hi");
+    }
+
+    #[test]
+    fn extract_json_object_closed_fence() {
+        let s = r#"```json
+{"speech": "x", "cmd_vel": null, "arm_position_rad": null}
+```"#;
+        let v = extract_json_object(s).expect("parse");
+        assert_eq!(v["speech"], "x");
     }
 }

@@ -67,6 +67,8 @@ pub fn send_action_goal(
 }
 
 pub const MSG_JOINT_STATE: &str = "sensor_msgs/msg/JointState";
+/// `std_msgs/Float64MultiArray` — maurice `arm` subscribes on `/mars/arm/commands`.
+pub const MSG_FLOAT64_MULTI_ARRAY: &str = "std_msgs/msg/Float64MultiArray";
 pub const MSG_TWIST: &str = "geometry_msgs/msg/Twist";
 pub const MSG_OCCUPANCY_GRID: &str = "nav_msgs/msg/OccupancyGrid";
 pub const MSG_COMPRESSED_IMAGE: &str = "sensor_msgs/msg/CompressedImage";

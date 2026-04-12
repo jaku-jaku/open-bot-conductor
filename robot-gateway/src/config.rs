@@ -80,7 +80,7 @@ impl GatewayConfig {
                 "/mars/arm/image_raw/compressed".to_string(),
             ],
             topic_cmd_vel: "/cmd_vel".to_string(),
-            topic_arm_commands: "/mars/arm/commands2".to_string(),
+            topic_arm_commands: "/mars/arm/commands".to_string(),
             topic_amcl_pose: None,
             topic_available_skills: "/brain/available_skills".to_string(),
             topic_brain_tts: "/brain/tts".to_string(),

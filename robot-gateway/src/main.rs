@@ -191,7 +191,7 @@ async fn send_handshake(write: &mut WsWrite, cfg: &GatewayConfig) -> Result<()> 
     send!(rosbridge::advertise(
         "adv_arm",
         &cfg.topic_arm_commands,
-        rosbridge::MSG_JOINT_STATE
+        rosbridge::MSG_FLOAT64_MULTI_ARRAY
     ));
     send!(rosbridge::advertise(
         "adv_brain_tts",
@@ -308,18 +308,16 @@ async fn write_brain_tts(write: &mut WsWrite, cfg: &GatewayConfig, text: String)
 
 async fn write_arm_joints(write: &mut WsWrite, cfg: &GatewayConfig, position: Vec<f64>) -> Result<()> {
     use tokio_tungstenite::tungstenite::Message;
-    let names: Vec<String> = (1..=position.len())
-        .map(|i| format!("joint{i}"))
-        .collect();
+    // `std_msgs/msg/Float64MultiArray` — same as maurice `arm` on `/mars/arm/commands`.
+    // One `MultiArrayDimension` so rosbridge/rclpy populate `data` consistently (empty `dim` is brittle).
+    let n = position.len();
+    let stride = n.max(1);
     let js = json!({
-        "header": {
-            "stamp": {"sec": 0, "nanosec": 0},
-            "frame_id": ""
+        "layout": {
+            "dim": [{ "label": "", "size": n, "stride": stride }],
+            "data_offset": 0
         },
-        "name": names,
-        "position": position,
-        "velocity": [],
-        "effort": [],
+        "data": position,
     });
     let p = rosbridge::publish(
         format!("p{}", uuid::Uuid::new_v4()),
@@ -394,16 +392,33 @@ async fn robot_connection_loop(
                     Some(GatewayToRobot::IpcLine(cmd_line)) => {
                         match serde_json::from_str::<IpcCommand>(&cmd_line) {
                             Ok(IpcCommand::CmdVel { linear_x, angular_z }) => {
-                                if let Err(e) = write_cmd_vel(&mut write, &cfg, linear_x, angular_z).await {
-                                    error!("write cmd_vel: {e}");
+                                match write_cmd_vel(&mut write, &cfg, linear_x, angular_z).await {
+                                    Ok(()) => {
+                                        info!(
+                                            "IPC cmd_vel -> {} linear_x={} angular_z={}",
+                                            cfg.topic_cmd_vel, linear_x, angular_z
+                                        );
+                                    }
+                                    Err(e) => error!("write cmd_vel: {e}"),
                                 }
                             }
                             Ok(IpcCommand::ArmJointState { position }) => {
                                 if !self_active_arm.load(Ordering::Relaxed) {
                                     continue;
                                 }
-                                if let Err(e) = write_arm_joints(&mut write, &cfg, position).await {
-                                    error!("write arm: {e}");
+                                let n = position.len();
+                                let preview: String = format!("{position:?}")
+                                    .chars()
+                                    .take(96)
+                                    .collect();
+                                match write_arm_joints(&mut write, &cfg, position).await {
+                                    Ok(()) => {
+                                        info!(
+                                            "IPC arm_joint_state -> {} ({} joints): {}",
+                                            cfg.topic_arm_commands, n, preview
+                                        );
+                                    }
+                                    Err(e) => error!("write arm: {e}"),
                                 }
                             }
                             Ok(IpcCommand::SelfActiveArm { enabled }) => {

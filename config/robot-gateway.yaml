@@ -20,7 +20,8 @@ topics:
     - /mars/main_camera/left/image_raw/compressed
     - /mars/arm/image_raw/compressed
   cmd_vel: /cmd_vel
-  arm_commands: /mars/arm/commands2
+  # std_msgs/Float64MultiArray — matches maurice_arm `arm` (not JointState on commands2).
+  arm_commands: /mars/arm/commands
   # Set to null or omit if unused.
   amcl_pose: /amcl_pose
   # brain_messages/AvailableSkills — cached for the skills IPC port.

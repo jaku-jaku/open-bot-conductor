@@ -1,7 +1,8 @@
+use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -11,10 +12,82 @@ const LEADER_ARM_EXE: &str = "leader-arm-sender.exe";
 #[cfg(not(windows))]
 const LEADER_ARM_EXE: &str = "leader-arm-sender";
 
+#[cfg(windows)]
+const ROBOT_GATEWAY_EXE: &str = "robot-gateway.exe";
+#[cfg(not(windows))]
+const ROBOT_GATEWAY_EXE: &str = "robot-gateway";
+
+#[cfg(windows)]
+const BRAIN_ROT_EXE: &str = "brain-rot.exe";
+#[cfg(not(windows))]
+const BRAIN_ROT_EXE: &str = "brain-rot";
+
+/// Repo root (`not-very-intuitive-robot/`): `CARGO_MANIFEST_DIR` is `…/conductor-ui/src-tauri`.
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 /// Repo-root `target/` (workspace `cargo build -p teleop` outputs here).
 /// `CARGO_MANIFEST_DIR` is `…/conductor-ui/src-tauri`; repo root is two levels up (not three).
 fn workspace_target_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+    workspace_root().join("target")
+}
+
+fn resolve_repo_binary(exe_name: &str, override_path: Option<String>) -> Result<PathBuf, String> {
+    if let Some(p) = override_path {
+        let p = p.trim();
+        if !p.is_empty() {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Ok(pb);
+            }
+        }
+    }
+    let base = workspace_target_dir();
+    for sub in ["release", "debug"] {
+        let candidate = base.join(sub).join(exe_name);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    let pkg = exe_name.trim_end_matches(".exe").replace('-', "_");
+    Err(format!(
+        "{exe_name} not found under {}/{{release,debug}} — from repo root run: cargo build -p {pkg}",
+        base.display()
+    ))
+}
+
+fn spawn_service_log_reader<R: std::io::Read + Send + 'static>(
+    app: &AppHandle,
+    service: &'static str,
+    stream: &'static str,
+    pipe: Option<R>,
+) {
+    let Some(pipe) = pipe else {
+        return;
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut reader = StdBufReader::new(pipe);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let _ = app.emit(
+                        "service-log",
+                        serde_json::json!({
+                            "service": service,
+                            "stream": stream,
+                            "line": line.trim_end()
+                        }),
+                    );
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 fn leader_arm_paths_release_debug() -> [PathBuf; 2] {
@@ -198,6 +271,222 @@ fn teleop_status(state: State<'_, TeleopChild>) -> Result<TeleopStatus, String> 
     }
 }
 
+// --- Local processes: robot-gateway + brain-rot (repo `target/debug|release`) ---
+
+pub struct RobotGatewayChild {
+    inner: Mutex<Option<Child>>,
+}
+
+impl Default for RobotGatewayChild {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+}
+
+pub struct BrainRotChild {
+    inner: Mutex<Option<Child>>,
+}
+
+impl Default for BrainRotChild {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceProcessStatus {
+    pub running: bool,
+}
+
+fn robot_gateway_stop_inner(state: &RobotGatewayChild) -> Result<(), String> {
+    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(mut c) = g.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+fn brain_rot_stop_inner(state: &BrainRotChild) -> Result<(), String> {
+    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(mut c) = g.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn workspace_root_path() -> String {
+    workspace_root().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+fn robot_gateway_default_binary() -> String {
+    resolve_repo_binary(ROBOT_GATEWAY_EXE, None)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn brain_rot_default_binary() -> String {
+    resolve_repo_binary(BRAIN_ROT_EXE, None)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn robot_gateway_start(
+    app: AppHandle,
+    state: State<'_, RobotGatewayChild>,
+    binary_path: Option<String>,
+    config_path: Option<String>,
+    robot_ws_url: Option<String>,
+    ipc_telemetry: Option<String>,
+    ipc_skills: Option<String>,
+) -> Result<(), String> {
+    robot_gateway_stop_inner(&state)?;
+    let bin = resolve_repo_binary(ROBOT_GATEWAY_EXE, binary_path)?;
+    let root = workspace_root();
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.current_dir(&root);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    // Prefer env vars (same as `robot-gateway` clap `env =`): works with any build that reads
+    // `ROBOT_GATEWAY_*` / `ROBOT_WS_URL`, and avoids `--config` etc. when an old binary is on PATH.
+    if let Some(ref c) = config_path {
+        let c = c.trim();
+        if !c.is_empty() {
+            cmd.env("ROBOT_GATEWAY_CONFIG", c);
+        }
+    }
+    if let Some(ref u) = robot_ws_url {
+        let u = u.trim();
+        if !u.is_empty() {
+            cmd.env("ROBOT_WS_URL", u);
+        }
+    }
+    if let Some(ref t) = ipc_telemetry {
+        let t = t.trim();
+        if !t.is_empty() {
+            cmd.env("ROBOT_GATEWAY_IPC", t);
+        }
+    }
+    if let Some(ref s) = ipc_skills {
+        let s = s.trim();
+        if !s.is_empty() {
+            cmd.env("ROBOT_GATEWAY_IPC_SKILLS", s);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+    spawn_service_log_reader(&app, "robot-gateway", "stdout", child.stdout.take());
+    spawn_service_log_reader(&app, "robot-gateway", "stderr", child.stderr.take());
+    *state.inner.lock().map_err(|e| e.to_string())? = Some(child);
+    Ok(())
+}
+
+#[tauri::command]
+fn robot_gateway_stop(state: State<'_, RobotGatewayChild>) -> Result<(), String> {
+    robot_gateway_stop_inner(&state)
+}
+
+#[tauri::command]
+fn robot_gateway_status(state: State<'_, RobotGatewayChild>) -> Result<ServiceProcessStatus, String> {
+    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(ref mut c) = *g {
+        match c.try_wait() {
+            Ok(Some(_)) => {
+                *g = None;
+                Ok(ServiceProcessStatus { running: false })
+            }
+            Ok(None) => Ok(ServiceProcessStatus { running: true }),
+            Err(e) => {
+                *g = None;
+                Err(format!("robot-gateway process: {e}"))
+            }
+        }
+    } else {
+        Ok(ServiceProcessStatus { running: false })
+    }
+}
+
+#[tauri::command]
+fn brain_rot_start(
+    app: AppHandle,
+    state: State<'_, BrainRotChild>,
+    binary_path: Option<String>,
+    ipc: Option<String>,
+    character: Option<String>,
+    secrets_file: Option<String>,
+) -> Result<(), String> {
+    brain_rot_stop_inner(&state)?;
+    let bin = resolve_repo_binary(BRAIN_ROT_EXE, binary_path)?;
+    let root = workspace_root();
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.current_dir(&root);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    if let Some(ref i) = ipc {
+        let i = i.trim();
+        if !i.is_empty() {
+            cmd.arg("--ipc").arg(i);
+        }
+    }
+    if let Some(ref c) = character {
+        let c = c.trim();
+        if !c.is_empty() {
+            cmd.arg("--character").arg(c);
+        }
+    }
+    if let Some(ref s) = secrets_file {
+        let s = s.trim();
+        if !s.is_empty() {
+            cmd.arg("--secrets-file").arg(s);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+    spawn_service_log_reader(&app, "brain-rot", "stdout", child.stdout.take());
+    spawn_service_log_reader(&app, "brain-rot", "stderr", child.stderr.take());
+    *state.inner.lock().map_err(|e| e.to_string())? = Some(child);
+    Ok(())
+}
+
+#[tauri::command]
+fn brain_rot_stop(state: State<'_, BrainRotChild>) -> Result<(), String> {
+    brain_rot_stop_inner(&state)
+}
+
+#[tauri::command]
+fn brain_rot_status(state: State<'_, BrainRotChild>) -> Result<ServiceProcessStatus, String> {
+    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(ref mut c) = *g {
+        match c.try_wait() {
+            Ok(Some(_)) => {
+                *g = None;
+                Ok(ServiceProcessStatus { running: false })
+            }
+            Ok(None) => Ok(ServiceProcessStatus { running: true }),
+            Err(e) => {
+                *g = None;
+                Err(format!("brain-rot process: {e}"))
+            }
+        }
+    } else {
+        Ok(ServiceProcessStatus { running: false })
+    }
+}
+
 /// One request/reply round-trip to `robot-gateway` skills IPC (same JSON line protocol as `nc`).
 /// One request/reply to `brain-rot` control TCP (default `127.0.0.1:9844`): one JSON line in, one line out.
 #[tauri::command]
@@ -360,6 +649,8 @@ pub fn run() {
     tauri::Builder::default()
         .manage(GatewayState::default())
         .manage(TeleopChild::default())
+        .manage(RobotGatewayChild::default())
+        .manage(BrainRotChild::default())
         .invoke_handler(tauri::generate_handler![
             gateway_connect,
             gateway_send,
@@ -371,7 +662,32 @@ pub fn run() {
             teleop_start,
             teleop_stop,
             teleop_status,
+            workspace_root_path,
+            robot_gateway_default_binary,
+            brain_rot_default_binary,
+            robot_gateway_start,
+            robot_gateway_stop,
+            robot_gateway_status,
+            brain_rot_start,
+            brain_rot_stop,
+            brain_rot_status,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Conductor");
+        .build(tauri::generate_context!())
+        .expect("error while building Conductor")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(rg) = app.try_state::<RobotGatewayChild>() {
+                    let _ = robot_gateway_stop_inner(&rg);
+                }
+                if let Some(br) = app.try_state::<BrainRotChild>() {
+                    let _ = brain_rot_stop_inner(&br);
+                }
+                if let Some(tp) = app.try_state::<TeleopChild>() {
+                    let _ = teleop_stop_inner(&tp);
+                }
+                if let Some(gw) = app.try_state::<GatewayState>() {
+                    abort_gateway(&gw);
+                }
+            }
+        });
 }

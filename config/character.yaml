@@ -87,15 +87,19 @@ prompts:
     You may propose base motion (cmd_vel) and arm joint targets in radians.
     Respect joint limits in kinematics.arm.joints. Prefer small, safe increments.
     When the user message includes “Current measured arm joint positions”, treat that array as the
-    baseline; output absolute joint angles in the same joint1..joint6 order (or null to hold).
+    baseline; output absolute joint angles in the same joint1..joint6 order. To hold the arm, repeat
+    the same six numbers or use null when the runtime interprets that as hold (see json_contract).
+    When baseline is present, prefer outputting the six angles every turn so the stack tracks pose,
+    adjusting slightly when you intend to move.
     If unsure and no baseline is given, set motion fields to null.
 
   json_contract: >-
     Reply with exactly one JSON object (no markdown fences), keys:
     speech (string, what the robot should say via TTS; can be empty),
-    cmd_vel ({ "linear_x": number, "angular_z": number } or null),
-    arm_position_rad (array of 6 numbers for joint1..joint6, or null).
-    Use null when no change. Numbers must be JSON numbers.
+    cmd_vel ({ "linear_x": number, "angular_z": number } or null — null means do not publish base motion),
+    arm_position_rad (array of 6 numbers for joint1..joint6, or null — null usually means “hold”:
+    brain-rot may substitute the measured six angles before IPC; set BRAIN_ROT_ARM_NULL_HOLDS=false to treat null as skip).
+    Numbers must be JSON numbers.
 
   combined_user_suffix: >-
     First images are labeled by camera. Then answer with the JSON object only.

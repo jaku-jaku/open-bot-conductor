@@ -9,7 +9,7 @@ use image::ExtendedColorType;
 /// Same shape as `main::CameraFrame`.
 pub type CameraFrame = (String, Vec<u8>, String);
 
-/// Scale so height ≤ `max_height` (e.g. 240 for “240p”). `max_height == 0` disables resize.
+/// Scale so height ≤ `max_height` (default 64 in brain-rot). `max_height == 0` disables resize.
 pub fn downscale_frame(frame: CameraFrame, max_height: u32, jpeg_quality: u8) -> CameraFrame {
     let (topic, bytes, mime) = frame;
     if max_height == 0 {

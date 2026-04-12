@@ -45,6 +45,160 @@ function formatJsonMaybe(raw: string): string {
   }
 }
 
+function readStoredIpcTelemetryAddr(): string {
+  try {
+    const v = localStorage.getItem("conductor_ipc_telemetry");
+    if (v != null && v.trim() !== "") return v.trim();
+  } catch {
+    /* ignore */
+  }
+  return "127.0.0.1:9842";
+}
+
+function readStoredIpcSkillsAddr(): string {
+  try {
+    const v = localStorage.getItem("conductor_ipc_skills");
+    if (v != null && v.trim() !== "") return v.trim();
+  } catch {
+    /* ignore */
+  }
+  return "127.0.0.1:9843";
+}
+
+/** NDJSON line for display: redact huge image/map payloads, pretty-print. */
+function redactTelemetryForPreview(line: TelemetryLine): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    channel: line.channel,
+    topic: line.topic,
+  };
+  if (line.msg == null) {
+    out.msg = line.msg;
+    return out;
+  }
+  if (typeof line.msg !== "object" || Array.isArray(line.msg)) {
+    out.msg = line.msg;
+    return out;
+  }
+  const m = { ...(line.msg as Record<string, unknown>) };
+  if (line.channel === "image") {
+    if (typeof m.data === "string") {
+      m.data = `[base64, ${m.data.length} chars]`;
+    } else if (Array.isArray(m.data)) {
+      m.data = `[${m.data.length} bytes]`;
+    }
+  }
+  if (line.channel === "map") {
+    if (Array.isArray(m.data) && m.data.length > 48) {
+      m.data = `[${m.data.length} occupancy values]`;
+    } else if (typeof m.data === "string" && m.data.length > 120) {
+      m.data = `[base64, ${m.data.length} chars]`;
+    }
+  }
+  out.msg = m;
+  return out;
+}
+
+function formatTelemetryLineForDisplay(payload: string): {
+  meta: { channel: string; topic: string } | null;
+  preview: string;
+} {
+  const trimmed = payload.trim();
+  if (!trimmed) {
+    return { meta: null, preview: "—" };
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as TelemetryLine;
+    const ch = typeof parsed.channel === "string" ? parsed.channel : "";
+    const topic = typeof parsed.topic === "string" ? parsed.topic : "";
+    const meta =
+      ch || topic
+        ? { channel: ch || "—", topic: topic || "—" }
+        : null;
+    const preview = JSON.stringify(redactTelemetryForPreview(parsed), null, 2);
+    return { meta, preview };
+  } catch {
+    return {
+      meta: null,
+      preview:
+        trimmed.length > 600
+          ? `${trimmed.slice(0, 600)}…\n(${trimmed.length} chars, not valid JSON)`
+          : `${trimmed}\n(not valid JSON)`,
+    };
+  }
+}
+
+function readStoredRobotIp(): string {
+  try {
+    const v = localStorage.getItem("conductor_robot_ip");
+    if (v != null && v.trim() !== "") return v.trim();
+  } catch {
+    /* ignore */
+  }
+  return "192.168.50.2";
+}
+
+function readStoredRosbridgePort(): number {
+  try {
+    const v = localStorage.getItem("conductor_rosbridge_port");
+    if (v != null) {
+      const n = Number.parseInt(v, 10);
+      if (Number.isFinite(n) && n >= 1 && n <= 65535) return n;
+    }
+  } catch {
+    /* ignore */
+  }
+  return 9090;
+}
+
+/** Quick-pick addresses for gateway + leader teleop (default first). */
+const ROBOT_IP_PRESETS = ["192.168.50.2", "172.17.30.109"] as const;
+
+function isRobotIpPreset(ip: string): boolean {
+  return (ROBOT_IP_PRESETS as readonly string[]).includes(ip.trim());
+}
+
+function RobotIpSelect(props: {
+  value: string;
+  onChange: (ip: string) => void;
+  disabled?: boolean;
+}) {
+  const sel = isRobotIpPreset(props.value) ? props.value.trim() : "__custom__";
+  return (
+    <div className="cc-robot-ip">
+      <select
+        className="cc-select"
+        value={sel}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "__custom__") props.onChange("");
+          else props.onChange(v);
+        }}
+        disabled={props.disabled}
+        aria-label="Robot IP preset"
+      >
+        {ROBOT_IP_PRESETS.map((ip) => (
+          <option key={ip} value={ip}>
+            {ip}
+          </option>
+        ))}
+        <option value="__custom__">Custom…</option>
+      </select>
+      {sel === "__custom__" ? (
+        <input
+          type="text"
+          value={props.value}
+          onChange={(e) => props.onChange(e.target.value)}
+          placeholder="e.g. 10.0.0.1"
+          autoComplete="off"
+          spellCheck={false}
+          disabled={props.disabled}
+          className="cc-robot-ip-custom"
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Build default JSON for `ExecuteSkill.goal.inputs` from `SkillInfo.inputs_json`
  * (object mapping param names to type hints: "str", "float", "int", "bool", "list[...]", etc.).
@@ -177,7 +331,7 @@ function drawOccupancyGrid(
 }
 
 export default function App() {
-  const [addr, setAddr] = useState("127.0.0.1:9842");
+  const [addr, setAddr] = useState(readStoredIpcTelemetryAddr);
   const [connected, setConnected] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
   const [jointLive, setJointLive] = useState<{
@@ -188,8 +342,8 @@ export default function App() {
   } | null>(null);
   const [jointHistory, setJointHistory] = useState<JointSample[]>([]);
   /** When false, joint charts are hidden and history is not accumulated (saves CPU). */
-  const [plottingEnabled, setPlottingEnabled] = useState(true);
-  const plottingEnabledRef = useRef(true);
+  const [plottingEnabled, setPlottingEnabled] = useState(false);
+  const plottingEnabledRef = useRef(false);
   /** topic → image src (data: or blob:) */
   const [cameraFeeds, setCameraFeeds] = useState<Record<string, string>>({});
   /** topic → measured update rate (Hz), rolling window */
@@ -200,8 +354,15 @@ export default function App() {
   /** cmd_vel: linear x (m/s), angular z (rad/s) — Twist uses SI units */
   const [linear, setLinear] = useState(0.08);
   const [angular, setAngular] = useState(0.35);
-  const [rawLine, setRawLine] = useState("");
-  const [skillsAddr, setSkillsAddr] = useState("127.0.0.1:9843");
+  const [ipcPreview, setIpcPreview] = useState("—");
+  const [ipcMeta, setIpcMeta] = useState<{
+    channel: string;
+    topic: string;
+  } | null>(null);
+  const [ipcMsgCount, setIpcMsgCount] = useState(0);
+  const [ipcHz, setIpcHz] = useState(0);
+  const ipcHzWindowRef = useRef(0);
+  const [skillsAddr, setSkillsAddr] = useState(readStoredIpcSkillsAddr);
   const [skillAction, setSkillAction] = useState("execute_skill");
   const [skillId, setSkillId] = useState("innate-os/arm_zero_position");
   /** String passed to ExecuteSkill.goal.inputs (often JSON object as a string). */
@@ -214,7 +375,7 @@ export default function App() {
   const [skillsBusy, setSkillsBusy] = useState(false);
   /** Leader arm: `teleop` crate (`leader-arm-sender`) + robot `udp_leader_receiver`. */
   const [teleopBinaryPath, setTeleopBinaryPath] = useState("");
-  const [teleopRobotIp, setTeleopRobotIp] = useState("192.168.50.2");
+  const [teleopRobotIp, setTeleopRobotIp] = useState(readStoredRobotIp);
   const [teleopDevice, setTeleopDevice] = useState(
     "/dev/cu.usbmodem5ABA1283041",
   );
@@ -244,12 +405,98 @@ export default function App() {
     }
     return false;
   });
-  /** Optional high-rate echo of measured joints (disable when brain-rot commands arm targets). */
-  const [streamArmHold, setStreamArmHold] = useState(false);
+  /** Optional ~20 Hz echo of measured joints (disable when brain-rot sends arm targets). */
+  const [streamArmHold, setStreamArmHold] = useState(() => {
+    try {
+      const v = localStorage.getItem("conductor_stream_arm_hold");
+      if (v === "1") return true;
+      if (v === "0") return false;
+    } catch {
+      /* ignore */
+    }
+    return false;
+  });
   const jointLiveRef = useRef(jointLive);
   /** `brain-rot` control req-rep TCP (default <code className="mono">127.0.0.1:9844</code>). */
   const [brainRotAddr, setBrainRotAddr] = useState("127.0.0.1:9844");
   const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
+
+  /** Repo root + local binaries (Tauri spawns `cargo build -p robot-gateway` / `brain-rot` outputs). */
+  const [workspaceRoot, setWorkspaceRoot] = useState("");
+  const [rgBinaryPath, setRgBinaryPath] = useState("");
+  const [brBinaryPath, setBrBinaryPath] = useState("");
+  const [rgRunning, setRgRunning] = useState(false);
+  const [brRunning, setBrRunning] = useState(false);
+  const [rgConfig, setRgConfig] = useState("config/robot-gateway.yaml");
+  /** Optional full `ws://…` — when set, overrides robot IP + port. */
+  const [rgWsUrl, setRgWsUrl] = useState("");
+  const [robotIp, setRobotIp] = useState(readStoredRobotIp);
+  const [rosbridgePort, setRosbridgePort] = useState(readStoredRosbridgePort);
+  const [rgIpcTel, setRgIpcTel] = useState("127.0.0.1:9842");
+  const [rgIpcSkills, setRgIpcSkills] = useState("127.0.0.1:9843");
+  const [brIpc, setBrIpc] = useState("127.0.0.1:9842");
+  const [brCharacter, setBrCharacter] = useState("config/character.yaml");
+  const [brSecrets, setBrSecrets] = useState("secret.env");
+  const [serviceLogs, setServiceLogs] = useState<
+    { id: number; service: string; stream: string; text: string }[]
+  >([]);
+  const serviceLogIdRef = useRef(0);
+  const logViewportRef = useRef<HTMLDivElement>(null);
+  const [logPanelOpen, setLogPanelOpen] = useState(true);
+  const [servicesBusy, setServicesBusy] = useState(false);
+
+  const effectiveRobotWsUrl = useMemo(() => {
+    const manual = rgWsUrl.trim();
+    if (manual.length > 0) return manual;
+    const ip = robotIp.trim();
+    if (ip.length === 0) return "";
+    const p =
+      Number.isFinite(rosbridgePort) && rosbridgePort >= 1 && rosbridgePort <= 65535
+        ? rosbridgePort
+        : 9090;
+    return `ws://${ip}:${p}`;
+  }, [robotIp, rosbridgePort, rgWsUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_robot_ip", robotIp);
+    } catch {
+      /* ignore */
+    }
+  }, [robotIp]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_rosbridge_port", String(rosbridgePort));
+    } catch {
+      /* ignore */
+    }
+  }, [rosbridgePort]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_ipc_telemetry", addr.trim());
+    } catch {
+      /* ignore */
+    }
+  }, [addr]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_ipc_skills", skillsAddr.trim());
+    } catch {
+      /* ignore */
+    }
+  }, [skillsAddr]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const n = ipcHzWindowRef.current;
+      ipcHzWindowRef.current = 0;
+      setIpcHz(n);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const revokeTopicBlob = useCallback((topic: string) => {
     const u = cameraBlobUrlsRef.current[topic];
@@ -287,6 +534,14 @@ export default function App() {
       /* ignore */
     }
   }, [selfActiveArm]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("conductor_stream_arm_hold", streamArmHold ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [streamArmHold]);
 
   const sendSelfActiveArm = useCallback(async (enabled: boolean) => {
     const line = JSON.stringify({ op: "self_active_arm", enabled });
@@ -374,13 +629,18 @@ export default function App() {
   }, [brainTtsText]);
 
   useEffect(() => {
+    let cancelled = false;
     let unlistenTelemetry: (() => void) | undefined;
     let unlistenDisc: (() => void) | undefined;
 
     const setup = async () => {
-      unlistenTelemetry = await listen<string>("telemetry", (ev) => {
+      const fnTel = await listen<string>("telemetry", (ev) => {
         const payload = ev.payload;
-        setRawLine(payload.slice(0, 800));
+        ipcHzWindowRef.current += 1;
+        setIpcMsgCount((c) => c + 1);
+        const { meta, preview } = formatTelemetryLineForDisplay(payload);
+        setIpcMeta(meta);
+        setIpcPreview(preview);
         try {
           const parsed = JSON.parse(payload) as TelemetryLine;
           if (parsed.channel === "joints" && parsed.msg && typeof parsed.msg === "object") {
@@ -456,15 +716,25 @@ export default function App() {
           /* ignore parse errors for partial lines */
         }
       });
-      unlistenDisc = await listen("gateway-disconnected", () => {
+      const fnDisc = await listen("gateway-disconnected", () => {
         setConnected(false);
         setJointLive(null);
         setJointHistory([]);
         clearAllCameras();
+        setIpcMeta(null);
+        setIpcPreview("—");
       });
+      if (cancelled) {
+        fnTel();
+        fnDisc();
+      } else {
+        unlistenTelemetry = fnTel;
+        unlistenDisc = fnDisc;
+      }
     };
     void setup();
     return () => {
+      cancelled = true;
       unlistenTelemetry?.();
       unlistenDisc?.();
     };
@@ -484,6 +754,11 @@ export default function App() {
     try {
       await invoke("gateway_connect", { addr });
       setConnected(true);
+      setIpcMsgCount(0);
+      ipcHzWindowRef.current = 0;
+      setIpcHz(0);
+      setIpcMeta(null);
+      setIpcPreview("Waiting for first NDJSON line…");
     } catch (e) {
       setConnected(false);
       setLastError(String(e));
@@ -498,7 +773,14 @@ export default function App() {
     }
     setConnected(false);
     clearAllCameras();
+    setIpcMeta(null);
+    setIpcPreview("—");
   };
+
+  const syncIpcAddrsFromGatewayCard = useCallback(() => {
+    setAddr(rgIpcTel.trim() || readStoredIpcTelemetryAddr());
+    setSkillsAddr(rgIpcSkills.trim() || readStoredIpcSkillsAddr());
+  }, [rgIpcTel, rgIpcSkills]);
 
   const skillsInvoke = useCallback(
     async (line: string) => {
@@ -641,6 +923,141 @@ export default function App() {
   }, [refreshTeleopDevices]);
 
   useEffect(() => {
+    void (async () => {
+      try {
+        setWorkspaceRoot(await invoke<string>("workspace_root_path"));
+        setRgBinaryPath(await invoke<string>("robot_gateway_default_binary"));
+        setBrBinaryPath(await invoke<string>("brain_rot_default_binary"));
+      } catch {
+        /* optional */
+      }
+    })();
+  }, []);
+
+  const pollServiceProcesses = useCallback(async () => {
+    try {
+      const g = await invoke<{ running: boolean }>("robot_gateway_status");
+      setRgRunning(g.running);
+    } catch {
+      setRgRunning(false);
+    }
+    try {
+      const b = await invoke<{ running: boolean }>("brain_rot_status");
+      setBrRunning(b.running);
+    } catch {
+      setBrRunning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void pollServiceProcesses();
+    const id = window.setInterval(() => void pollServiceProcesses(), 2000);
+    return () => window.clearInterval(id);
+  }, [pollServiceProcesses]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      const fn = await listen<{ service: string; stream: string; line: string }>(
+        "service-log",
+        (ev) => {
+          const p = ev.payload;
+          serviceLogIdRef.current += 1;
+          const id = serviceLogIdRef.current;
+          setServiceLogs((prev) => {
+            const row = {
+              id,
+              service: p.service,
+              stream: p.stream,
+              text: p.line,
+            };
+            const next = [...prev, row];
+            return next.length > 500 ? next.slice(-500) : next;
+          });
+        },
+      );
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = logViewportRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [serviceLogs]);
+
+  const startRobotGateway = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("robot_gateway_start", {
+        binaryPath: rgBinaryPath.trim() || null,
+        configPath: rgConfig.trim() || null,
+        robotWsUrl: effectiveRobotWsUrl.trim() || null,
+        ipcTelemetry: rgIpcTel.trim() || null,
+        ipcSkills: rgIpcSkills.trim() || null,
+      });
+      await pollServiceProcesses();
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [rgBinaryPath, rgConfig, effectiveRobotWsUrl, rgIpcTel, rgIpcSkills, pollServiceProcesses]);
+
+  const stopRobotGateway = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("robot_gateway_stop");
+      await pollServiceProcesses();
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [pollServiceProcesses]);
+
+  const startBrainRot = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("brain_rot_start", {
+        binaryPath: brBinaryPath.trim() || null,
+        ipc: brIpc.trim() || null,
+        character: brCharacter.trim() || null,
+        secretsFile: brSecrets.trim() || null,
+      });
+      await pollServiceProcesses();
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [brBinaryPath, brIpc, brCharacter, brSecrets, pollServiceProcesses]);
+
+  const stopBrainRot = useCallback(async () => {
+    setLastError(null);
+    setServicesBusy(true);
+    try {
+      await invoke("brain_rot_stop");
+      await pollServiceProcesses();
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      setServicesBusy(false);
+    }
+  }, [pollServiceProcesses]);
+
+  useEffect(() => {
     const id = window.setInterval(() => void pollTeleopStatus(), 2000);
     return () => window.clearInterval(id);
   }, [pollTeleopStatus]);
@@ -704,77 +1121,416 @@ export default function App() {
 
   return (
     <div className="app">
-      <h1>Conductor</h1>
-      <p style={{ fontSize: "0.85rem", color: "#888", marginTop: "-0.5rem" }}>
-        Run{" "}
-        <code className="mono" style={{ color: "#a5b4fc" }}>
-          robot-gateway
-        </code>{" "}
-        first, then connect to its IPC address (default{" "}
-        <code className="mono">127.0.0.1:9842</code>).
-      </p>
-
-      <div className="row">
-        <label>
-          Gateway IPC (host:port)
-          <input
-            type="text"
-            value={addr}
-            onChange={(e) => setAddr(e.target.value)}
-            disabled={connected}
-          />
-        </label>
-        {!connected ? (
-          <button type="button" onClick={() => void connect()}>
-            Connect
-          </button>
-        ) : (
-          <button type="button" className="secondary" onClick={() => void disconnect()}>
-            Disconnect
-          </button>
-        )}
-        <span className={`status ${connected ? "ok" : "bad"}`}>
-          {connected ? "Connected" : "Disconnected"}
-        </span>
-        {lastError && <span className="status bad">{lastError}</span>}
-      </div>
-
-      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
-        <h2>Self active arm (telemetry IPC)</h2>
-        <p
-          className="mono"
-          style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
-        >
-          When <strong>off</strong>, <code>robot-gateway</code> ignores <code>arm_joint_state</code> lines from
-          IPC (e.g. <code>brain-rot</code>). Turn <strong>on</strong> to allow autonomous / streamed arm
-          commands. Optional <strong>joint hold stream</strong> re-publishes measured joints at ~20&nbsp;Hz —
-          turn it off if <code>brain-rot</code> is sending targets so streams do not fight.
-        </p>
-        <div className="row" style={{ alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: "0.35rem", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={selfActiveArm}
-              disabled={!connected}
-              onChange={(e) => setSelfActiveArm(e.target.checked)}
-            />
-            Enable self active arm (apply IPC <code>arm_joint_state</code>)
-          </label>
-          <span className={`status ${selfActiveArm ? "ok" : "bad"}`}>
-            {selfActiveArm ? "IPC arm ON" : "IPC arm blocked"}
-          </span>
+      <header className="command-center__hero">
+        <div className="command-center__hero-text">
+          <p className="command-center__eyebrow">Local stack</p>
+          <h1 className="command-center__title">Conductor</h1>
+          <p className="command-center__subtitle">
+            Launch binaries from the repo <code className="app__code">target/</code>, then connect this UI to
+            telemetry IPC. Works when Conductor is run from the workspace (dev) or a build that preserves repo
+            paths.
+          </p>
         </div>
-        <div className="row" style={{ alignItems: "center", marginTop: "0.5rem", flexWrap: "wrap", gap: "0.75rem" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: "0.35rem", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={streamArmHold}
-              disabled={!connected || !selfActiveArm}
-              onChange={(e) => setStreamArmHold(e.target.checked)}
-            />
-            Stream joint hold (~20&nbsp;Hz, measured → gateway)
-          </label>
+        {workspaceRoot ? (
+          <div className="command-center__repo" title={workspaceRoot}>
+            <span className="command-center__repo-label">Workspace</span>
+            <code className="command-center__repo-path">{workspaceRoot}</code>
+          </div>
+        ) : null}
+      </header>
+
+      <section className="command-center" aria-label="Services and connection">
+        <div className="command-center__grid">
+          <article className={`cc-card cc-card--gateway ${rgRunning ? "cc-card--live" : ""}`}>
+            <div className="cc-card__top">
+              <span className="cc-card__icon" aria-hidden>
+                ◈
+              </span>
+              <div>
+                <h2 className="cc-card__title">robot-gateway</h2>
+                <p className="cc-card__desc">Rosbridge → TCP NDJSON (telemetry + skills)</p>
+              </div>
+              <span className={`cc-pulse ${rgRunning ? "cc-pulse--on" : ""}`} title={rgRunning ? "Running" : "Stopped"} />
+            </div>
+            <div className="cc-card__status">
+              <span className={`pill pill--${rgRunning ? "ok" : "bad"}`}>
+                {rgRunning ? "Running" : "Stopped"}
+              </span>
+            </div>
+            <label className="cc-field">
+              <span>Binary (optional override)</span>
+              <input
+                type="text"
+                value={rgBinaryPath}
+                onChange={(e) => setRgBinaryPath(e.target.value)}
+                placeholder="target/debug/robot-gateway"
+                spellCheck={false}
+                disabled={servicesBusy}
+              />
+            </label>
+            <label className="cc-field">
+              <span>Config path</span>
+              <input
+                type="text"
+                value={rgConfig}
+                onChange={(e) => setRgConfig(e.target.value)}
+                spellCheck={false}
+                disabled={servicesBusy}
+              />
+            </label>
+            <div className="cc-field-row">
+              <label className="cc-field">
+                <span>Robot IP</span>
+                <RobotIpSelect value={robotIp} onChange={setRobotIp} disabled={servicesBusy} />
+              </label>
+              <label className="cc-field">
+                <span>Rosbridge port</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={rosbridgePort}
+                  onChange={(e) => {
+                    const n = Number.parseInt(e.target.value, 10);
+                    setRosbridgePort(Number.isFinite(n) ? n : 9090);
+                  }}
+                  disabled={servicesBusy}
+                />
+              </label>
+            </div>
+            <p className="cc-card__hint cc-card__hint--ws">
+              {rgWsUrl.trim() ? (
+                <>
+                  Using override: <code className="app__code">{rgWsUrl.trim()}</code>
+                </>
+              ) : (
+                <>
+                  WebSocket for gateway:{" "}
+                  <code className="app__code">
+                    {effectiveRobotWsUrl || "— (set robot IP)"}
+                  </code>
+                </>
+              )}
+            </p>
+            <label className="cc-field">
+              <span>Full WebSocket URL (optional — overrides IP + port)</span>
+              <input
+                type="text"
+                value={rgWsUrl}
+                onChange={(e) => setRgWsUrl(e.target.value)}
+                placeholder="Leave empty to use Robot IP × port"
+                spellCheck={false}
+                disabled={servicesBusy}
+              />
+            </label>
+            <div className="cc-field-row">
+              <label className="cc-field">
+                <span>Telemetry bind</span>
+                <input
+                  type="text"
+                  value={rgIpcTel}
+                  onChange={(e) => setRgIpcTel(e.target.value)}
+                  disabled={servicesBusy}
+                />
+              </label>
+              <label className="cc-field">
+                <span>Skills bind</span>
+                <input
+                  type="text"
+                  value={rgIpcSkills}
+                  onChange={(e) => setRgIpcSkills(e.target.value)}
+                  disabled={servicesBusy}
+                />
+              </label>
+            </div>
+            <div className="cc-card__actions">
+              <button type="button" disabled={servicesBusy || rgRunning} onClick={() => void startRobotGateway()}>
+                Start
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={servicesBusy || !rgRunning}
+                onClick={() => void stopRobotGateway()}
+              >
+                Stop
+              </button>
+            </div>
+          </article>
+
+          <article className={`cc-card cc-card--brain ${brRunning ? "cc-card--live" : ""}`}>
+            <div className="cc-card__top">
+              <span className="cc-card__icon cc-card__icon--brain" aria-hidden>
+                ✦
+              </span>
+              <div>
+                <h2 className="cc-card__title">brain-rot</h2>
+                <p className="cc-card__desc">Camera IPC → Gemini → TTS / motion</p>
+              </div>
+              <span className={`cc-pulse ${brRunning ? "cc-pulse--on" : ""}`} title={brRunning ? "Running" : "Stopped"} />
+            </div>
+            <div className="cc-card__status">
+              <span className={`pill pill--${brRunning ? "ok" : "bad"}`}>
+                {brRunning ? "Running" : "Stopped"}
+              </span>
+            </div>
+            <label className="cc-field">
+              <span>Binary (optional override)</span>
+              <input
+                type="text"
+                value={brBinaryPath}
+                onChange={(e) => setBrBinaryPath(e.target.value)}
+                placeholder="target/debug/brain-rot"
+                spellCheck={false}
+                disabled={servicesBusy}
+              />
+            </label>
+            <label className="cc-field">
+              <span>Telemetry IPC (must match gateway)</span>
+              <input
+                type="text"
+                value={brIpc}
+                onChange={(e) => setBrIpc(e.target.value)}
+                disabled={servicesBusy}
+              />
+            </label>
+            <label className="cc-field">
+              <span>Character YAML</span>
+              <input
+                type="text"
+                value={brCharacter}
+                onChange={(e) => setBrCharacter(e.target.value)}
+                disabled={servicesBusy}
+              />
+            </label>
+            <label className="cc-field">
+              <span>Secrets file</span>
+              <input
+                type="text"
+                value={brSecrets}
+                onChange={(e) => setBrSecrets(e.target.value)}
+                disabled={servicesBusy}
+              />
+            </label>
+            <div className="cc-card__actions">
+              <button type="button" disabled={servicesBusy || brRunning} onClick={() => void startBrainRot()}>
+                Start
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={servicesBusy || !brRunning}
+                onClick={() => void stopBrainRot()}
+              >
+                Stop
+              </button>
+            </div>
+          </article>
+
+          <article className={`cc-card cc-card--client ${connected ? "cc-card--live" : ""}`}>
+            <div className="cc-card__top">
+              <span className="cc-card__icon cc-card__icon--client" aria-hidden>
+                ⎘
+              </span>
+              <div>
+                <h2 className="cc-card__title">Conductor client</h2>
+                <p className="cc-card__desc">TCP client to gateway telemetry stream</p>
+              </div>
+              <span className={`cc-pulse ${connected ? "cc-pulse--on" : ""}`} title={connected ? "Live" : "Idle"} />
+            </div>
+            <div className="cc-card__status">
+              <span className={`pill pill--${connected ? "ok" : "bad"}`}>
+                {connected ? "Streaming" : "Disconnected"}
+              </span>
+            </div>
+            <label className="cc-field">
+              <span>Gateway IPC (host:port)</span>
+              <input
+                type="text"
+                value={addr}
+                onChange={(e) => setAddr(e.target.value)}
+                disabled={connected}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <p className="cc-card__hint">
+              Start <code className="app__code">robot-gateway</code> first, then connect here. Use{" "}
+              <strong>Match gateway binds</strong> to copy telemetry + skills ports from the robot-gateway
+              card (left).
+            </p>
+            <div className="cc-card__actions cc-card__actions--split">
+              {!connected ? (
+                <button type="button" onClick={() => void connect()}>
+                  Connect
+                </button>
+              ) : (
+                <button type="button" className="secondary" onClick={() => void disconnect()}>
+                  Disconnect
+                </button>
+              )}
+              <button
+                type="button"
+                className="secondary"
+                disabled={connected}
+                title="Set telemetry + skills addresses from robot-gateway IPC fields"
+                onClick={() => syncIpcAddrsFromGatewayCard()}
+              >
+                Match gateway binds
+              </button>
+            </div>
+            {lastError && (
+              <p className="cc-card__error" title={lastError}>
+                {lastError.length > 200 ? `${lastError.slice(0, 200)}…` : lastError}
+              </p>
+            )}
+          </article>
         </div>
+
+        <div className="command-center__logs">
+          <button
+            type="button"
+            className="command-center__logs-toggle"
+            onClick={() => setLogPanelOpen((o) => !o)}
+            aria-expanded={logPanelOpen}
+          >
+            <span className="command-center__logs-title">Live service logs</span>
+            <span className="command-center__logs-meta">
+              {serviceLogs.length} lines {logPanelOpen ? "▼" : "▶"}
+            </span>
+          </button>
+          {logPanelOpen ? (
+            <>
+              <div ref={logViewportRef} className="command-center__log-viewport" role="log">
+                {serviceLogs.length === 0 ? (
+                  <p className="command-center__log-empty">Start a service to stream stdout/stderr here.</p>
+                ) : (
+                  serviceLogs.map((row) => (
+                    <div key={row.id} className="command-center__log-line">
+                      <span className="command-center__log-svc">{row.service}</span>
+                      <span className="command-center__log-stream">{row.stream}</span>
+                      <span className="command-center__log-text">{row.text}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="command-center__log-actions">
+                <button type="button" className="secondary" onClick={() => setServiceLogs([])}>
+                  Clear
+                </button>
+              </div>
+            </>
+          ) : null}
+        </div>
+      </section>
+
+      <div className="panel panel-wide arm-ipc" style={{ marginBottom: "1rem" }}>
+        <div className="arm-ipc__head">
+          <div>
+            <h2 className="arm-ipc__title">Self active arm</h2>
+            <p className="arm-ipc__lede">
+              Telemetry IPC: gateway applies <code>arm_joint_state</code> only when arm is{" "}
+              <strong>on</strong>. Use joint hold to re-send measured pose at ~20&nbsp;Hz — disable it when{" "}
+              <code>brain-rot</code> streams its own targets.
+            </p>
+          </div>
+        </div>
+
+        <div className="arm-ipc__rows">
+          <div className="arm-ipc__row">
+            <div className="arm-ipc__row-label">
+              <strong>IPC arm commands</strong>
+              <p className="arm-ipc__row-hint">
+                When off, <code>robot-gateway</code> drops incoming <code>arm_joint_state</code> (e.g. from
+                brain-rot). Required before the arm follows IPC.
+              </p>
+            </div>
+            <div
+              className="segmented"
+              role="group"
+              aria-label="Apply IPC arm_joint_state"
+            >
+              <button
+                type="button"
+                className={`arm-ipc__seg--off ${!selfActiveArm ? "is-selected" : ""}`}
+                disabled={!connected}
+                aria-pressed={!selfActiveArm}
+                onClick={() => setSelfActiveArm(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                className={`arm-ipc__seg--on ${selfActiveArm ? "is-selected" : ""}`}
+                disabled={!connected}
+                aria-pressed={selfActiveArm}
+                onClick={() => setSelfActiveArm(true)}
+              >
+                On
+              </button>
+            </div>
+            <span
+              className={`arm-ipc__pill ${!connected ? "arm-ipc__pill--muted" : selfActiveArm ? "arm-ipc__pill--ok" : "arm-ipc__pill--bad"}`}
+            >
+              {!connected ? "Disconnected" : selfActiveArm ? "IPC arm ON" : "IPC arm blocked"}
+            </span>
+          </div>
+
+          <div className="arm-ipc__row">
+            <div className="arm-ipc__row-label">
+              <strong>Joint hold stream</strong>
+              <p className="arm-ipc__row-hint">
+                ~20&nbsp;Hz measured joints → gateway (same topic as brain-rot). Turn off if something else
+                commands the arm.
+              </p>
+            </div>
+            <div
+              className="segmented"
+              role="group"
+              aria-label="Stream joint hold at ~20 Hz"
+            >
+              <button
+                type="button"
+                className={`arm-ipc__seg--off ${!streamArmHold ? "is-selected" : ""}`}
+                disabled={!connected || !selfActiveArm}
+                aria-pressed={!streamArmHold}
+                onClick={() => setStreamArmHold(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                className={`arm-ipc__seg--on ${streamArmHold ? "is-selected" : ""}`}
+                disabled={!connected || !selfActiveArm}
+                aria-pressed={streamArmHold}
+                onClick={() => setStreamArmHold(true)}
+              >
+                ~20 Hz
+              </button>
+            </div>
+            <span
+              className={`arm-ipc__pill ${!connected || !selfActiveArm ? "arm-ipc__pill--muted" : streamArmHold ? "arm-ipc__pill--ok" : "arm-ipc__pill--bad"}`}
+            >
+              {!connected
+                ? "Need connection"
+                : !selfActiveArm
+                  ? "Enable IPC arm first"
+                  : streamArmHold
+                    ? "Hold streaming"
+                    : "Hold off"}
+            </span>
+          </div>
+        </div>
+
+        <details>
+          <summary>Why two switches?</summary>
+          <p style={{ margin: 0, lineHeight: 1.45 }}>
+            <strong>IPC arm</strong> is the safety gate: nothing from telemetry IPC moves the arm until you
+            opt in. <strong>Joint hold</strong> is optional feedback — it repeats the current measured pose so
+            the controller keeps position; if <code>brain-rot</code> is already publishing targets, turn hold
+            off to avoid competing streams.
+          </p>
+        </details>
       </div>
 
       <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
@@ -1063,14 +1819,9 @@ export default function App() {
           <code className="mono">target/debug</code> or <code className="mono">target/release</code>.
         </p>
         <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", marginBottom: "0.75rem" }}>
-          <label>
+          <label className="teleop-robot-ip-label">
             Robot IP (Jetson)
-            <input
-              type="text"
-              value={teleopRobotIp}
-              onChange={(e) => setTeleopRobotIp(e.target.value)}
-              placeholder="192.168.x.x"
-            />
+            <RobotIpSelect value={teleopRobotIp} onChange={setTeleopRobotIp} />
           </label>
           <label>
             UDP port
@@ -1293,7 +2044,7 @@ export default function App() {
               </li>
               <li>
                 <strong>Arm:</strong> <code>/mars/arm/state</code>,{" "}
-                <code>/mars/arm/commands2</code>, <code>/joint_states</code>, MoveIt services
+                <code>/mars/arm/commands</code>, <code>/joint_states</code>, MoveIt services
               </li>
               <li>
                 <strong>Cameras:</strong>{" "}
@@ -1398,56 +2149,102 @@ export default function App() {
           </div>
         </div>
 
-        <div className="panel panel-wide">
-          <div
-            className="row"
-            style={{
-              alignItems: "center",
-              justifyContent: "space-between",
-              marginBottom: "0.35rem",
-            }}
-          >
-            <h2 style={{ margin: 0 }}>Joint history</h2>
-            <button
-              type="button"
-              className={plottingEnabled ? "secondary" : undefined}
-              onClick={() => {
-                setPlottingEnabled((on) => {
-                  if (on) setJointHistory([]);
-                  return !on;
-                });
-              }}
-            >
-              {plottingEnabled ? "Disable plotting" : "Enable plotting"}
-            </button>
+        <div className="panel panel-wide joint-history">
+          <div className="joint-history__head">
+            <div className="joint-history__intro">
+              <h2 className="joint-history__title">Joint history</h2>
+              <p className="joint-history__lede">
+                Last 400 samples from <code>/mars/arm/state</code> (or <code>ROBOT_TOPIC_JOINTS</code>).
+                Velocity/effort may be flat if the driver omits them.
+                {!plottingEnabled && (
+                  <span className="joint-history__hint"> Live joint table still updates.</span>
+                )}
+              </p>
+            </div>
+            <div className="joint-history__toolbar">
+              <span className="joint-history__toolbar-label" id="joint-plot-label">
+                Charts
+              </span>
+              <div
+                className="segmented"
+                role="group"
+                aria-labelledby="joint-plot-label"
+                aria-label="Record joint history and show charts"
+              >
+                <button
+                  type="button"
+                  className={`arm-ipc__seg--off ${!plottingEnabled ? "is-selected" : ""}`}
+                  aria-pressed={!plottingEnabled}
+                  onClick={() => {
+                    setPlottingEnabled((prev) => {
+                      if (prev) setJointHistory([]);
+                      return false;
+                    });
+                  }}
+                >
+                  Off
+                </button>
+                <button
+                  type="button"
+                  className={`arm-ipc__seg--on ${plottingEnabled ? "is-selected" : ""}`}
+                  aria-pressed={plottingEnabled}
+                  onClick={() => setPlottingEnabled(true)}
+                >
+                  On
+                </button>
+              </div>
+            </div>
           </div>
-          <p
-            className="mono"
-            style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
-          >
-            Last 400 samples from <code>/mars/arm/state</code> (or your{" "}
-            <code>ROBOT_TOPIC_JOINTS</code> topic). Velocity/effort are flat if the driver
-            publishes zeros or empty arrays.
-            {!plottingEnabled && (
-              <>
-                {" "}
-                <span style={{ color: "#a87878" }}>Plotting is off — live joint table above still updates.</span>
-              </>
-            )}
-          </p>
           {plottingEnabled ? (
             <JointCharts names={jointLive?.names ?? []} samples={jointHistory} />
           ) : (
-            <p className="mono" style={{ margin: 0, color: "#666", fontSize: "0.85rem" }}>
-              Charts hidden; enable plotting to record and display history again.
+            <p className="joint-history__empty">
+              Plotting is off by default to save CPU. Turn <strong>Charts</strong> on to record and display
+              joint traces.
             </p>
           )}
         </div>
       </div>
 
-      <div className="panel" style={{ marginTop: "1rem" }}>
-        <h2>Last telemetry (truncated)</h2>
-        <div className="mono">{rawLine || "—"}</div>
+      <div className="panel panel--ipc-telemetry">
+        <div className="ipc-telemetry__head">
+          <div>
+            <h2 className="panel__title-tight">Telemetry IPC stream</h2>
+            <p className="panel__micro">
+              NDJSON from <code className="app__code">{addr.trim() || "—"}</code>. Large image/map
+              payloads are summarized so the UI stays responsive.
+            </p>
+          </div>
+          <div className="ipc-telemetry__stats" aria-live="polite">
+            <span className="ipc-telemetry__stat">
+              <span className="ipc-telemetry__stat-label">Messages</span>
+              <span className="ipc-telemetry__stat-value">{ipcMsgCount}</span>
+            </span>
+            <span className="ipc-telemetry__stat">
+              <span className="ipc-telemetry__stat-label">~Hz</span>
+              <span className="ipc-telemetry__stat-value">{connected ? ipcHz : "—"}</span>
+            </span>
+          </div>
+        </div>
+        {ipcMeta ? (
+          <dl className="ipc-telemetry__meta">
+            <div>
+              <dt>Channel</dt>
+              <dd>{ipcMeta.channel}</dd>
+            </div>
+            <div>
+              <dt>Topic</dt>
+              <dd title={ipcMeta.topic}>{ipcMeta.topic}</dd>
+            </div>
+          </dl>
+        ) : (
+          <p className="ipc-telemetry__meta ipc-telemetry__meta--empty">
+            {connected ? "No parsed frame yet." : "Connect to see channel / topic."}
+          </p>
+        )}
+        <pre className="telemetry-preview telemetry-preview--ipc" tabIndex={0}>
+          {ipcPreview}
+        </pre>
       </div>
     </div>
   );
