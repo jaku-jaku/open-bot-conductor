@@ -13,10 +13,10 @@ install:
 build-teleop:
 	cd {{source_directory()}}/.. && cargo build -p teleop
 
-# Dev (Vite + Tauri). Builds robot-gateway + brain-rot first so the UI always runs fresh binaries.
+# Dev (Vite + Tauri). Both robot-gateway and brain-rot are built inline via `cargo run` when
+# started from the UI, so no pre-build step is needed here.
 # Unset CI — some shells set CI=1 which breaks the Tauri CLI.
 dev:
-	cd {{source_directory()}}/.. && cargo build -p robot-gateway -p brain-rot
 	cd {{source_directory()}} && env -u CI npm run tauri dev
 
 # Production web build only

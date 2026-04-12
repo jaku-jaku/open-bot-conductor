@@ -12,28 +12,22 @@ const LEADER_ARM_EXE: &str = "leader-arm-sender.exe";
 #[cfg(not(windows))]
 const LEADER_ARM_EXE: &str = "leader-arm-sender";
 
-#[cfg(windows)]
-const ROBOT_GATEWAY_EXE: &str = "robot-gateway.exe";
-#[cfg(not(windows))]
-const ROBOT_GATEWAY_EXE: &str = "robot-gateway";
-
-#[cfg(windows)]
-const BRAIN_ROT_EXE: &str = "brain-rot.exe";
-#[cfg(not(windows))]
-const BRAIN_ROT_EXE: &str = "brain-rot";
-
 /// Repo root (`not-very-intuitive-robot/`): `CARGO_MANIFEST_DIR` is `…/conductor-ui/src-tauri`.
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Repo-root `target/` (workspace `cargo build -p teleop` outputs here).
-/// `CARGO_MANIFEST_DIR` is `…/conductor-ui/src-tauri`; repo root is two levels up (not three).
+/// Repo-root `target/` (workspace outputs here).
 fn workspace_target_dir() -> PathBuf {
     workspace_root().join("target")
 }
 
-fn resolve_repo_binary(exe_name: &str, override_path: Option<String>) -> Result<PathBuf, String> {
+fn leader_arm_paths_release_debug() -> [PathBuf; 2] {
+    let base = workspace_target_dir();
+    [base.join("release").join(LEADER_ARM_EXE), base.join("debug").join(LEADER_ARM_EXE)]
+}
+
+fn resolve_leader_arm_binary(override_path: Option<String>) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         let p = p.trim();
         if !p.is_empty() {
@@ -41,19 +35,19 @@ fn resolve_repo_binary(exe_name: &str, override_path: Option<String>) -> Result<
             if pb.exists() {
                 return Ok(pb);
             }
+            // Stale UI default often points at release/ while only debug/ exists — fall through.
         }
     }
-    let base = workspace_target_dir();
-    for sub in ["release", "debug"] {
-        let candidate = base.join(sub).join(exe_name);
-        if candidate.exists() {
-            return Ok(candidate);
+    for d in leader_arm_paths_release_debug() {
+        if d.exists() {
+            return Ok(d);
         }
     }
-    let pkg = exe_name.trim_end_matches(".exe").replace('-', "_");
     Err(format!(
-        "{exe_name} not found under {}/{{release,debug}} — from repo root run: cargo build -p {pkg}",
-        base.display()
+        "leader-arm-sender not found under {} (looked in target/release and target/debug). \
+         From the repo root run: cargo build -p teleop, or cargo build -p teleop --release. \
+         You can also set the full path in the UI.",
+        workspace_target_dir().display()
     ))
 }
 
@@ -90,34 +84,7 @@ fn spawn_service_log_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-fn leader_arm_paths_release_debug() -> [PathBuf; 2] {
-    let base = workspace_target_dir();
-    [base.join("release").join(LEADER_ARM_EXE), base.join("debug").join(LEADER_ARM_EXE)]
-}
-
-fn resolve_leader_arm_binary(override_path: Option<String>) -> Result<PathBuf, String> {
-    if let Some(p) = override_path {
-        let p = p.trim();
-        if !p.is_empty() {
-            let pb = PathBuf::from(p);
-            if pb.exists() {
-                return Ok(pb);
-            }
-            // Stale UI default often points at release/ while only debug/ exists — fall through.
-        }
-    }
-    for d in leader_arm_paths_release_debug() {
-        if d.exists() {
-            return Ok(d);
-        }
-    }
-    Err(format!(
-        "leader-arm-sender not found under {} (looked in target/release and target/debug). \
-         From the repo root run: cargo build -p teleop, or cargo build -p teleop --release. \
-         You can also set the full path in the UI.",
-        workspace_target_dir().display()
-    ))
-}
+// ---- Leader arm teleop ----
 
 #[cfg(unix)]
 fn teleop_list_devices_impl() -> Vec<String> {
@@ -157,9 +124,7 @@ pub struct TeleopChild {
 
 impl Default for TeleopChild {
     fn default() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
+        Self { inner: Mutex::new(None) }
     }
 }
 
@@ -271,31 +236,7 @@ fn teleop_status(state: State<'_, TeleopChild>) -> Result<TeleopStatus, String> 
     }
 }
 
-// --- Local processes: robot-gateway + brain-rot (repo `target/debug|release`) ---
-
-pub struct RobotGatewayChild {
-    inner: Mutex<Option<Child>>,
-}
-
-impl Default for RobotGatewayChild {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
-    }
-}
-
-pub struct BrainRotChild {
-    inner: Mutex<Option<Child>>,
-}
-
-impl Default for BrainRotChild {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(None),
-        }
-    }
-}
+// ---- Shared status type ----
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -303,16 +244,19 @@ pub struct ServiceProcessStatus {
     pub running: bool,
 }
 
-fn robot_gateway_stop_inner(state: &RobotGatewayChild) -> Result<(), String> {
-    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
-    if let Some(mut c) = g.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    Ok(())
+// ---- robot-gateway  (cargo run — always up-to-date) ----
+
+pub struct RobotGatewayChild {
+    inner: Mutex<Option<Child>>,
 }
 
-fn brain_rot_stop_inner(state: &BrainRotChild) -> Result<(), String> {
+impl Default for RobotGatewayChild {
+    fn default() -> Self {
+        Self { inner: Mutex::new(None) }
+    }
+}
+
+fn robot_gateway_stop_inner(state: &RobotGatewayChild) -> Result<(), String> {
     let mut g = state.inner.lock().map_err(|e| e.to_string())?;
     if let Some(mut c) = g.take() {
         let _ = c.kill();
@@ -326,40 +270,25 @@ fn workspace_root_path() -> String {
     workspace_root().to_string_lossy().to_string()
 }
 
-#[tauri::command]
-fn robot_gateway_default_binary() -> String {
-    resolve_repo_binary(ROBOT_GATEWAY_EXE, None)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-fn brain_rot_default_binary() -> String {
-    resolve_repo_binary(BRAIN_ROT_EXE, None)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
-}
-
+/// Start robot-gateway via `cargo run -p robot-gateway --` so the binary is always rebuilt if stale.
+/// Config is passed via env vars, same as the `just robot-gateway::run` recipe.
 #[tauri::command]
 fn robot_gateway_start(
     app: AppHandle,
     state: State<'_, RobotGatewayChild>,
-    binary_path: Option<String>,
     config_path: Option<String>,
     robot_ws_url: Option<String>,
     ipc_telemetry: Option<String>,
     ipc_skills: Option<String>,
 ) -> Result<(), String> {
     robot_gateway_stop_inner(&state)?;
-    let bin = resolve_repo_binary(ROBOT_GATEWAY_EXE, binary_path)?;
     let root = workspace_root();
-    let mut cmd = std::process::Command::new(&bin);
+    let mut cmd = std::process::Command::new("cargo");
     cmd.current_dir(&root);
+    cmd.args(["run", "-p", "robot-gateway", "--"]);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    // Prefer env vars (same as `robot-gateway` clap `env =`): works with any build that reads
-    // `ROBOT_GATEWAY_*` / `ROBOT_WS_URL`, and avoids `--config` etc. when an old binary is on PATH.
     if let Some(ref c) = config_path {
         let c = c.trim();
         if !c.is_empty() {
@@ -386,7 +315,7 @@ fn robot_gateway_start(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+        .map_err(|e| format!("cargo run robot-gateway: {e}"))?;
     spawn_service_log_reader(&app, "robot-gateway", "stdout", child.stdout.take());
     spawn_service_log_reader(&app, "robot-gateway", "stderr", child.stderr.take());
     *state.inner.lock().map_err(|e| e.to_string())? = Some(child);
@@ -418,20 +347,41 @@ fn robot_gateway_status(state: State<'_, RobotGatewayChild>) -> Result<ServicePr
     }
 }
 
+// ---- brain-rot  (cargo run — always up-to-date) ----
+
+pub struct BrainRotChild {
+    inner: Mutex<Option<Child>>,
+}
+
+impl Default for BrainRotChild {
+    fn default() -> Self {
+        Self { inner: Mutex::new(None) }
+    }
+}
+
+fn brain_rot_stop_inner(state: &BrainRotChild) -> Result<(), String> {
+    let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+    if let Some(mut c) = g.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+/// Start brain-rot via `cargo run -p brain-rot --` so the binary is always rebuilt if stale.
 #[tauri::command]
 fn brain_rot_start(
     app: AppHandle,
     state: State<'_, BrainRotChild>,
-    binary_path: Option<String>,
     ipc: Option<String>,
     character: Option<String>,
     secrets_file: Option<String>,
 ) -> Result<(), String> {
     brain_rot_stop_inner(&state)?;
-    let bin = resolve_repo_binary(BRAIN_ROT_EXE, binary_path)?;
     let root = workspace_root();
-    let mut cmd = std::process::Command::new(&bin);
+    let mut cmd = std::process::Command::new("cargo");
     cmd.current_dir(&root);
+    cmd.args(["run", "-p", "brain-rot", "--"]);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -455,7 +405,7 @@ fn brain_rot_start(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+        .map_err(|e| format!("cargo run brain-rot: {e}"))?;
     spawn_service_log_reader(&app, "brain-rot", "stdout", child.stdout.take());
     spawn_service_log_reader(&app, "brain-rot", "stderr", child.stderr.take());
     *state.inner.lock().map_err(|e| e.to_string())? = Some(child);
@@ -487,7 +437,8 @@ fn brain_rot_status(state: State<'_, BrainRotChild>) -> Result<ServiceProcessSta
     }
 }
 
-/// One request/reply round-trip to `robot-gateway` skills IPC (same JSON line protocol as `nc`).
+// ---- brain-rot req-rep control ----
+
 /// One request/reply to `brain-rot` control TCP (default `127.0.0.1:9844`): one JSON line in, one line out.
 #[tauri::command]
 async fn brain_rot_control(addr: String, line: String) -> Result<String, String> {
@@ -513,6 +464,8 @@ async fn brain_rot_control(addr: String, line: String) -> Result<String, String>
     Ok(out.trim().to_string())
 }
 
+// ---- skills IPC req-rep ----
+
 #[tauri::command]
 async fn skills_invoke(addr: String, line: String) -> Result<String, String> {
     let addr = addr.trim();
@@ -536,6 +489,8 @@ async fn skills_invoke(addr: String, line: String) -> Result<String, String> {
         .map_err(|e| format!("skills read: {e}"))?;
     Ok(out.trim().to_string())
 }
+
+// ---- Gateway telemetry TCP client ----
 
 pub struct GatewayState {
     read_handle: Mutex<Option<JoinHandle<()>>>,
@@ -663,8 +618,6 @@ pub fn run() {
             teleop_stop,
             teleop_status,
             workspace_root_path,
-            robot_gateway_default_binary,
-            brain_rot_default_binary,
             robot_gateway_start,
             robot_gateway_stop,
             robot_gateway_status,

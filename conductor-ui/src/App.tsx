@@ -393,6 +393,7 @@ export default function App() {
   /** Text published as std_msgs/String to `/brain/tts` (innate-os brain_client TTS). */
   const [brainTtsText, setBrainTtsText] = useState("");
   const [brainTtsStatus, setBrainTtsStatus] = useState<string | null>(null);
+  const [armUtilsReply, setArmUtilsReply] = useState<string | null>(null);
 
   /** When true, robot-gateway applies IPC `arm_joint_state` (brain-rot / Conductor stream). */
   const [selfActiveArm, setSelfActiveArm] = useState(() => {
@@ -421,10 +422,8 @@ export default function App() {
   const [brainRotAddr, setBrainRotAddr] = useState("127.0.0.1:9844");
   const [brainRotReply, setBrainRotReply] = useState<string | null>(null);
 
-  /** Repo root + local binaries (Tauri spawns `cargo build -p robot-gateway` / `brain-rot` outputs). */
+  /** Repo root path (display only). */
   const [workspaceRoot, setWorkspaceRoot] = useState("");
-  const [rgBinaryPath, setRgBinaryPath] = useState("");
-  const [brBinaryPath, setBrBinaryPath] = useState("");
   const [rgRunning, setRgRunning] = useState(false);
   const [brRunning, setBrRunning] = useState(false);
   const [rgConfig, setRgConfig] = useState("config/robot-gateway.yaml");
@@ -812,6 +811,25 @@ export default function App() {
     }
   }, [skillsInvoke]);
 
+  const runArmUtils = useCallback(
+    async (command: "torque_on" | "torque_off" | "reboot_arm") => {
+      setArmUtilsReply(null);
+      const line = JSON.stringify({
+        op: "send_action_goal",
+        id: `arm-utils-${Date.now()}`,
+        action: "execute_skill",
+        type: "brain_messages/action/ExecuteSkill",
+        goal: {
+          skill_type: "innate-os/arm_utils",
+          inputs: JSON.stringify({ command }),
+        },
+      });
+      const r = await skillsInvoke(line);
+      setArmUtilsReply(r ? formatJsonMaybe(r) : null);
+    },
+    [skillsInvoke],
+  );
+
   const rosDiscovery = useCallback(
     (op: "list_topics" | "list_services" | "list_nodes") => {
       const line = JSON.stringify({ op, id: `ui-${Date.now()}` });
@@ -926,8 +944,6 @@ export default function App() {
     void (async () => {
       try {
         setWorkspaceRoot(await invoke<string>("workspace_root_path"));
-        setRgBinaryPath(await invoke<string>("robot_gateway_default_binary"));
-        setBrBinaryPath(await invoke<string>("brain_rot_default_binary"));
       } catch {
         /* optional */
       }
@@ -999,7 +1015,6 @@ export default function App() {
     setServicesBusy(true);
     try {
       await invoke("robot_gateway_start", {
-        binaryPath: rgBinaryPath.trim() || null,
         configPath: rgConfig.trim() || null,
         robotWsUrl: effectiveRobotWsUrl.trim() || null,
         ipcTelemetry: rgIpcTel.trim() || null,
@@ -1011,7 +1026,7 @@ export default function App() {
     } finally {
       setServicesBusy(false);
     }
-  }, [rgBinaryPath, rgConfig, effectiveRobotWsUrl, rgIpcTel, rgIpcSkills, pollServiceProcesses]);
+  }, [rgConfig, effectiveRobotWsUrl, rgIpcTel, rgIpcSkills, pollServiceProcesses]);
 
   const stopRobotGateway = useCallback(async () => {
     setLastError(null);
@@ -1031,7 +1046,6 @@ export default function App() {
     setServicesBusy(true);
     try {
       await invoke("brain_rot_start", {
-        binaryPath: brBinaryPath.trim() || null,
         ipc: brIpc.trim() || null,
         character: brCharacter.trim() || null,
         secretsFile: brSecrets.trim() || null,
@@ -1042,7 +1056,7 @@ export default function App() {
     } finally {
       setServicesBusy(false);
     }
-  }, [brBinaryPath, brIpc, brCharacter, brSecrets, pollServiceProcesses]);
+  }, [brIpc, brCharacter, brSecrets, pollServiceProcesses]);
 
   const stopBrainRot = useCallback(async () => {
     setLastError(null);
@@ -1156,18 +1170,8 @@ export default function App() {
               <span className={`pill pill--${rgRunning ? "ok" : "bad"}`}>
                 {rgRunning ? "Running" : "Stopped"}
               </span>
+              <span className="cc-card__hint" style={{ fontSize: "0.7rem" }}>cargo run -p robot-gateway</span>
             </div>
-            <label className="cc-field">
-              <span>Binary (optional override)</span>
-              <input
-                type="text"
-                value={rgBinaryPath}
-                onChange={(e) => setRgBinaryPath(e.target.value)}
-                placeholder="target/debug/robot-gateway"
-                spellCheck={false}
-                disabled={servicesBusy}
-              />
-            </label>
             <label className="cc-field">
               <span>Config path</span>
               <input
@@ -1273,18 +1277,8 @@ export default function App() {
               <span className={`pill pill--${brRunning ? "ok" : "bad"}`}>
                 {brRunning ? "Running" : "Stopped"}
               </span>
+              <span className="cc-card__hint" style={{ fontSize: "0.7rem" }}>cargo run -p brain-rot</span>
             </div>
-            <label className="cc-field">
-              <span>Binary (optional override)</span>
-              <input
-                type="text"
-                value={brBinaryPath}
-                onChange={(e) => setBrBinaryPath(e.target.value)}
-                placeholder="target/debug/brain-rot"
-                spellCheck={false}
-                disabled={servicesBusy}
-              />
-            </label>
             <label className="cc-field">
               <span>Telemetry IPC (must match gateway)</span>
               <input
@@ -1531,6 +1525,52 @@ export default function App() {
             off to avoid competing streams.
           </p>
         </details>
+      </div>
+
+      <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>
+        <h2>Arm utils (skills IPC)</h2>
+        <p
+          className="mono"
+          style={{ fontSize: "0.75rem", color: "#8a8aaa", margin: "0 0 0.75rem" }}
+        >
+          Calls <code>innate-os/arm_utils</code> via the skills port (9843) →{" "}
+          <code>brain_client</code> → ROS service on the robot.{" "}
+          <code>reboot_arm</code> clears Dynamixel hardware errors.{" "}
+          <code>torque_off</code> lets you reposition the arm by hand.
+        </p>
+        <div className="row" style={{ alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
+          <button
+            type="button"
+            disabled={skillsBusy}
+            onClick={() => void runArmUtils("torque_on")}
+          >
+            Torque on
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={skillsBusy}
+            onClick={() => void runArmUtils("torque_off")}
+          >
+            Torque off
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={skillsBusy}
+            onClick={() => void runArmUtils("reboot_arm")}
+          >
+            Reboot arm
+          </button>
+        </div>
+        {armUtilsReply && (
+          <pre
+            className="skills-reply mono"
+            style={{ marginTop: "0.75rem" }}
+          >
+            {armUtilsReply}
+          </pre>
+        )}
       </div>
 
       <div className="panel panel-wide" style={{ marginBottom: "1rem" }}>

@@ -17,7 +17,6 @@ default:
 
 # Tauri UI (same as `just conductor-ui::dev`). Use this if you prefer not typing `::`.
 conductor-ui-dev:
-	cd {{justfile_directory()}} && cargo build -p robot-gateway -p brain-rot
 	cd {{justfile_directory()}}/conductor-ui && env -u CI npm run tauri dev
 
 # Install Rust via rustup (stable toolchain). Skips if rustc is already on PATH.
