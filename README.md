@@ -1,8 +1,11 @@
 # Maurice — Not Very Intuitive Robot
 
-> RoboHacks 2026
+> RoboHacks 2026 ; https://iterate.inc/robohacks?tab=submissions&submission=4af12fec-7101-4c58-b34a-89f194713e16
 
 Maurice is a curious, thoughtful mobile robot with a 6-DOF arm, stereo head cameras, and a multi-agent LLM brain. He explores spaces, remembers what he sees, forms theories, and engages with people — driven by genuine wonder rather than scripted behaviour.
+
+
+[![Youtube Demo](https://img.youtube.com/vi/64RsXh-9BXA/0.jpg)](https://youtu.be/64RsXh-9BXA?si=B2sF3i1-SjXcO66v)
 
 ---
 
